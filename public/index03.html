@@ -1,0 +1,1865 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes">
+<meta name="theme-color" content="#0a0e27">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="icon" type="image/png" href="/icon-192.png">
+<link rel="apple-touch-icon" href="/icon-192.png">
+<title>Кроссфит Дневник — WOD, FBB, 1ПМ</title>
+<link rel="manifest" href="/manifest.json">
+<!-- Подключение библиотек для графиков и OCR -->
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+
+<!-- ИСПРАВЛЕНО: Корректное подключение Firebase Compat SDK -->
+<script src="https://www.gstatic.com/firebasejs/9.22.0/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/9.22.0/firebase-firestore-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/9.22.0/firebase-auth-compat.js"></script>
+
+<script>
+  // ====== КОНФИГУРАЦИЯ FIREBASE ======
+  const firebaseConfig = {
+    apiKey: "AIzaSyAQJNsYwziWJ8pa15PaBDvnp0BVyb5PT3w",
+    authDomain: "crossfit-diary-2026-ru.firebaseapp.com",
+    projectId: "crossfit-diary-2026-ru",
+    storageBucket: "crossfit-diary-2026-ru.firebasestorage.app",
+    messagingSenderId:"602349592995",
+    appId:"1:602349592995:web:1656397155dc7ae6e9fa16"
+  };
+  
+  // Инициализация Firebase
+  firebase.initializeApp(firebaseConfig);
+  const db = firebase.firestore();
+  const fbAuth = firebase.auth();
+  
+  // Глобальные переменные для авторизации
+  let CURRENT_UID = null;
+  let CURRENT_ROLE = 'athlete';
+  
+  console.log("✅ Firebase подключён!");
+
+
+  // ====== ОБЛАЧНАЯ СИНХРОНИЗАЦИЯ ======
+  async function pullFromCloud() {
+    if (!CURRENT_UID) return;
+    try {
+      const userRef = db.collection('users').doc(CURRENT_UID);
+      const [prof, maxes, wods, cal, sub] = await Promise.all([
+        userRef.get(),
+        userRef.collection('maxes').doc('main').get(),
+        userRef.collection('workouts').orderBy('date','desc').limit(200).get(),
+        userRef.collection('calendar').get(),
+        userRef.collection('subscription').doc('main').get()
+      ]);
+      
+      let localProfile = JSON.parse(localStorage.getItem('user_profile') || '{}');
+      if (prof.exists) localProfile = { ...localProfile, ...prof.data() };
+      if (maxes.exists) localProfile.maxes = { ...(localProfile.maxes || {}), ...maxes.data() };
+      
+      localStorage.setItem('user_profile', JSON.stringify(localProfile));
+      if (wods.size) localStorage.setItem('workout_history', JSON.stringify(wods.docs.map(d => ({ id: d.id, ...d.data() }))));
+      if (cal.size) localStorage.setItem('calendar_workouts', JSON.stringify(cal.docs.map(d => d.id)));
+      if (sub.exists) localStorage.setItem('subscription', JSON.stringify(sub.data()));
+      
+    } catch(e) { console.warn('Ошибка синхронизации из облака:', e); }
+  }
+
+  async function cloudSaveProfile(data) {
+    if (!CURRENT_UID) return;
+    const userRef = db.collection('users').doc(CURRENT_UID);
+    await userRef.set({ 
+      name: data.name, age: data.age, height: data.height, weight: data.weight, 
+      gender: data.gender, measure_date: data.measure_date 
+    }, { merge: true });
+    if (data.maxes) await userRef.collection('maxes').doc('main').set(data.maxes, { merge: true });
+    if (data.tests) await userRef.collection('tests').doc('main').set(data.tests, { merge: true });
+  }
+
+  async function cloudSaveWorkout(entry) {
+    if (!CURRENT_UID) return;
+    await db.collection('users').doc(CURRENT_UID).collection('workouts').add({ 
+      ...entry, date: new Date().toISOString() 
+    });
+  }
+
+  async function cloudSaveCalendar() {
+    if (!CURRENT_UID) return;
+    const dates = JSON.parse(localStorage.getItem('calendar_workouts') || '[]');
+    const batch = db.batch();
+    const refBase = db.collection('users').doc(CURRENT_UID).collection('calendar');
+    // Очищаем старое (упрощенно: перезаписываем текущий месяц, в идеале нужен более сложный синхронизатор)
+    dates.forEach(d => batch.set(refBase.doc(d), { trained: true }, { merge: true }));
+    await batch.commit();
+  }
+
+  async function cloudSaveSubscription(subData) {
+    if (!CURRENT_UID) return;
+    await db.collection('users').doc(CURRENT_UID).collection('subscription').doc('main').set(subData, { merge: true });
+  }
+
+  // Уникальный ID клиента
+  let clientId = localStorage.getItem('client_id');
+  if (!clientId) {
+    clientId = 'client_' + Math.random().toString(36).substr(2, 9);
+    localStorage.setItem('client_id', clientId);
+  }
+
+  async function syncToTrainer() {
+    if (!CURRENT_UID) return;
+    try {
+      const profile = JSON.parse(localStorage.getItem('user_profile') || '{}');
+      const workouts = JSON.parse(localStorage.getItem('workout_history') || '[]');
+      const subscription = JSON.parse(localStorage.getItem('subscription') || '{"total":0,"used":0,"endDate":"","type":"Стандарт"}');
+      const lastWorkout = workouts.length > 0 ? workouts[0].date : null; // 0, т.к. orderBy desc
+
+      const clientData = {
+        clientId: CURRENT_UID,
+        name: profile.name || 'Новый клиент',
+        phone: profile.phone || 'Не указан',
+        subscription: subscription,
+        remainingDays: Math.max(0, (subscription.total || 0) - (subscription.used || 0)),
+        lastWorkout: lastWorkout,
+        totalWorkouts: workouts.length,
+        maxes: profile.maxes || {},
+        updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+      };
+      await db.collection('clients').doc(CURRENT_UID).set(clientData, { merge: true });
+      console.log('✅ Данные успешно отправлены тренеру');
+    } catch (error) {
+      console.error('❌ Ошибка синхронизации с тренером:', error);
+    }
+  }
+</script>
+
+<style>
+/* Стили остались без изменений, они отличные */
+* { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+:root {
+  --bg-dark: #0a0e27; --bg-card: #151a3a; --bg-card-2: #1e2548;
+  --accent: #ff6b35; --accent-2: #f7931e; --accent-3: #00d9ff;
+  --success: #00e676; --danger: #ff3860; --warning: #ffdd57;
+  --text: #ffffff; --text-dim: #a0a8c8; --border: #2a3158;
+  --gradient-1: linear-gradient(135deg, #ff6b35 0%, #f7931e 100%);
+  --gradient-2: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+  --gradient-3: linear-gradient(135deg, #00d9ff 0%, #0099ff 100%);
+  --gradient-4: linear-gradient(135deg, #11998e 0%, #38ef7d 100%);
+}
+body {
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  background: var(--bg-dark); color: var(--text); min-height: 100vh; overflow-x: hidden;
+  background-image: radial-gradient(circle at 10% 20%, rgba(255, 107, 53, 0.08) 0%, transparent 40%),
+                    radial-gradient(circle at 90% 80%, rgba(0, 217, 255, 0.08) 0%, transparent 40%);
+}
+.screen { display: none; min-height: 100vh; padding: 20px; padding-bottom: 100px; animation: fadeIn 0.3s ease; }
+.screen.active { display: block; }
+@keyframes fadeIn { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
+@keyframes slideUp { from { transform: translateY(100%); opacity: 0; } to { transform: translateY(0); opacity: 1; } }
+@keyframes slideDown { from { transform: translateY(-100%); opacity: 0; } to { transform: translateY(0); opacity: 1; } }
+
+h1 { font-size: 28px; font-weight: 800; margin-bottom: 20px; background: var(--gradient-1); -webkit-background-clip: text; -webkit-text-fill-color: transparent; background-clip: text; }
+h2 { font-size: 20px; font-weight: 700; margin-bottom: 15px; color: var(--text); }
+h3 { font-size: 16px; font-weight: 600; margin-bottom: 10px; color: var(--text-dim); }
+
+.card { background: var(--bg-card); border: 1px solid var(--border); border-radius: 16px; padding: 20px; margin-bottom: 15px; backdrop-filter: blur(10px); transition: all 0.3s ease; }
+.card:hover { border-color: rgba(255, 107, 53, 0.3); }
+
+.btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; padding: 14px 24px; border: none; border-radius: 12px; font-size: 15px; font-weight: 600; cursor: pointer; transition: all 0.2s ease; background: var(--bg-card-2); color: var(--text); width: 100%; font-family: inherit; }
+.btn:active { transform: scale(0.97); }
+.btn-primary { background: var(--gradient-1); color: white; box-shadow: 0 4px 15px rgba(255, 107, 53, 0.3); }
+.btn-secondary { background: var(--gradient-3); color: white; }
+.btn-success { background: var(--gradient-4); color: white; }
+.btn-danger { background: var(--danger); color: white; }
+.btn-ghost { background: transparent; border: 1px solid var(--border); }
+.btn-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.btn-row-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; }
+
+input, select, textarea { width: 100%; padding: 12px 14px; background: var(--bg-card-2); border: 1px solid var(--border); border-radius: 10px; color: var(--text); font-size: 15px; font-family: inherit; transition: all 0.2s ease; }
+input:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px rgba(255, 107, 53, 0.15); }
+label { display: block; font-size: 13px; color: var(--text-dim); margin-bottom: 6px; font-weight: 500; }
+.form-group { margin-bottom: 14px; }
+
+.menu-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 20px; }
+.menu-item { background: var(--bg-card); border: 1px solid var(--border); border-radius: 16px; padding: 20px 15px; text-align: center; cursor: pointer; transition: all 0.2s ease; text-decoration: none; color: var(--text); }
+.menu-item:active { transform: scale(0.96); }
+.menu-item:hover { border-color: var(--accent); transform: translateY(-2px); }
+.menu-item .icon { font-size: 32px; margin-bottom: 8px; display: block; }
+.menu-item .label { font-size: 13px; font-weight: 600; }
+
+.back-btn { display: inline-flex; align-items: center; gap: 6px; background: transparent; border: none; color: var(--accent); font-size: 14px; font-weight: 600; cursor: pointer; margin-bottom: 15px; padding: 8px 0; }
+
+table { width: 100%; border-collapse: collapse; }
+th, td { padding: 10px 8px; text-align: left; border-bottom: 1px solid var(--border); font-size: 14px; }
+th { color: var(--text-dim); font-weight: 500; font-size: 12px; text-transform: uppercase; }
+td input { padding: 8px; font-size: 14px; }
+
+.timer-display { font-size: 80px; font-weight: 800; text-align: center; font-variant-numeric: tabular-nums; background: var(--gradient-1); -webkit-background-clip: text; -webkit-text-fill-color: transparent; background-clip: text; margin: 20px 0; font-family: 'Courier New', monospace; letter-spacing: 2px; }
+.timer-info { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin: 15px 0; }
+.timer-info-item { background: var(--bg-card-2); padding: 12px; border-radius: 10px; text-align: center; }
+.timer-info-item .val { font-size: 18px; font-weight: 700; color: var(--accent); }
+.timer-info-item .lbl { font-size: 10px; color: var(--text-dim); text-transform: uppercase; margin-top: 4px; }
+.timer-controls { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-top: 20px; }
+.timer-controls .btn { padding: 16px 8px; font-size: 13px; }
+.timer-settings { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.timer-settings .form-group { margin-bottom: 10px; }
+
+.volume-control { display: flex; align-items: center; gap: 10px; padding: 12px; background: var(--bg-card-2); border-radius: 10px; margin-top: 10px; }
+.volume-control input[type="range"] { flex: 1; -webkit-appearance: none; background: transparent; padding: 0; border: none; }
+.volume-control input[type="range"]::-webkit-slider-runnable-track { height: 6px; background: var(--border); border-radius: 3px; }
+.volume-control input[type="range"]::-webkit-slider-thumb { -webkit-appearance: none; width: 18px; height: 18px; background: var(--accent); border-radius: 50%; margin-top: -6px; cursor: pointer; }
+
+.analog-clock { position: relative; width: 260px; height: 260px; margin: 20px auto; border-radius: 50%; background: radial-gradient(circle, var(--bg-card-2) 0%, var(--bg-card) 100%); border: 4px solid var(--accent); box-shadow: 0 0 30px rgba(255, 107, 53, 0.3), inset 0 0 20px rgba(0,0,0,0.5); }
+.analog-clock .clock-number { position: absolute; font-size: 18px; font-weight: 700; color: var(--text); }
+.analog-clock .clock-hand { position: absolute; bottom: 50%; left: 50%; transform-origin: bottom center; background: var(--accent); border-radius: 4px; transition: transform 0.3s ease; }
+.analog-clock .hand-minute { width: 4px; height: 100px; margin-left: -2px; background: var(--accent-3); }
+.analog-clock .hand-second { width: 2px; height: 115px; margin-left: -1px; background: var(--danger); }
+.analog-clock .clock-center { position: absolute; top: 50%; left: 50%; width: 16px; height: 16px; background: var(--accent); border-radius: 50%; transform: translate(-50%, -50%); z-index: 10; box-shadow: 0 0 10px rgba(255, 107, 53, 0.8); }
+.analog-clock .clock-progress { position: absolute; top: -4px; left: -4px; right: -4px; bottom: -4px; border-radius: 50%; border: 4px solid transparent; border-top-color: var(--success); transition: transform 1s linear; }
+
+.timer-mode-toggle { display: flex; gap: 8px; margin-bottom: 15px; background: var(--bg-card-2); padding: 4px; border-radius: 12px; }
+.timer-mode-toggle .mode-btn { flex: 1; padding: 10px; background: transparent; border: none; color: var(--text-dim); font-weight: 600; cursor: pointer; border-radius: 8px; font-size: 13px; transition: all 0.2s; }
+.timer-mode-toggle .mode-btn.active { background: var(--gradient-1); color: white; }
+
+.toast-container { .toast-container { position: absolute; top: 20px; left: 50%; transform: translateX(-50%); z-index: 10000; pointer-events: none; width: 90%; max-width: 400px; } }
+.toast { background: var(--bg-card); border: 1px solid var(--border); border-radius: 12px; padding: 14px 18px; margin-bottom: 10px; box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5); animation: slideDown 0.3s ease; display: flex; align-items: center; gap: 10px; font-size: 14px; font-weight: 500; }
+.toast.success { border-color: var(--success); background: linear-gradient(135deg, rgba(0, 230, 118, 0.15), var(--bg-card)); }
+.toast.error { border-color: var(--danger); background: linear-gradient(135deg, rgba(255, 56, 96, 0.15), var(--bg-card)); }
+.toast.info { border-color: var(--accent-3); background: linear-gradient(135deg, rgba(0, 217, 255, 0.15), var(--bg-card)); }
+
+.modal-overlay { display: none; position: absolute; top: 0; left: 0; right: 0; bottom: 0; background: rgba(0, 0, 0, 0.7); backdrop-filter: blur(5px); z-index: 9000; align-items: center; justify-content: center; padding: 20px; }
+.modal-overlay.active { display: flex; }
+.modal { background: var(--bg-card); border-radius: 20px; padding: 24px; max-width: 400px; width: 100%; animation: slideUp 0.3s ease; border: 1px solid var(--border); max-height: 90vh; overflow-y: auto; }
+
+.wod-card { background: var(--bg-card); border: 1px solid var(--border); border-radius: 16px; padding: 18px; margin-bottom: 12px; cursor: pointer; transition: all 0.2s ease; }
+.wod-card:active { transform: scale(0.98); }
+.wod-card:hover { border-color: var(--accent); }
+.wod-card .wod-name { font-size: 20px; font-weight: 800; background: var(--gradient-1); -webkit-background-clip: text; -webkit-text-fill-color: transparent; background-clip: text; margin-bottom: 6px; }
+.wod-card .wod-desc { font-size: 13px; color: var(--text-dim); line-height: 1.5; }
+.wod-card .wod-meta { display: flex; gap: 12px; margin-top: 10px; font-size: 12px; color: var(--accent-3); }
+
+.stat-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; margin-bottom: 15px; }
+.stat-card { background: var(--bg-card); border: 1px solid var(--border); border-radius: 14px; padding: 16px; text-align: center; }
+.stat-card .val { font-size: 28px; font-weight: 800; background: var(--gradient-1); -webkit-background-clip: text; -webkit-text-fill-color: transparent; background-clip: text; }
+.stat-card .lbl { font-size: 11px; color: var(--text-dim); text-transform: uppercase; margin-top: 4px; }
+
+.calendar-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 15px; }
+.calendar-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px; }
+.cal-day-name { text-align: center; font-size: 11px; color: var(--text-dim); padding: 6px 0; font-weight: 600; }
+.cal-day { aspect-ratio: 1; display: flex; align-items: center; justify-content: center; background: var(--bg-card-2); border-radius: 8px; font-size: 13px; cursor: pointer; transition: all 0.2s ease; position: relative; }
+.cal-day.empty { background: transparent; cursor: default; }
+.cal-day.today { background: var(--gradient-1); color: white; font-weight: 700; }
+.cal-day.has-workout {
+  background: rgba(0, 230, 118, 0.15) !important;
+  border: 1px solid var(--success);
+  color: var(--success);
+  font-weight: 700;
+  box-shadow: 0 0 8px rgba(0, 230, 118, 0.2);
+}
+.cal-day.today.has-workout {
+  background: var(--gradient-1) !important;
+  color: white;
+  border: 2px solid var(--success);
+}
+.cal-day.has-workout::after {
+  content: ''; position: absolute; bottom: 4px; width: 6px; height: 6px; border-radius: 50%; background: var(--success); box-shadow: 0 0 4px var(--success);
+}
+.cal-day.today.has-workout::after { background: white; box-shadow: 0 0 4px white; }
+
+.sub-card { background: var(--bg-card); border: 2px solid var(--border); border-radius: 16px; padding: 20px; margin-bottom: 12px; cursor: pointer; transition: all 0.2s ease; position: relative; overflow: hidden; }
+.sub-card:active { transform: scale(0.98); }
+.sub-card.active { border-color: var(--success); background: linear-gradient(135deg, rgba(0, 230, 118, 0.1), var(--bg-card)); }
+.sub-card .sub-visits { font-size: 40px; font-weight: 800; color: var(--accent); }
+.sub-card .sub-name { font-size: 16px; font-weight: 600; margin-top: 4px; }
+
+.checkbox-row { display: flex; align-items: center; gap: 10px; padding: 10px; background: var(--bg-card-2); border-radius: 10px; margin-bottom: 8px; cursor: pointer; }
+.checkbox-row input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--accent); }
+
+.tabs { display: flex; gap: 6px; margin-bottom: 15px; overflow-x: auto; padding-bottom: 5px; }
+.tab { padding: 8px 14px; background: var(--bg-card-2); border: 1px solid var(--border); border-radius: 10px; font-size: 13px; font-weight: 600; cursor: pointer; white-space: nowrap; color: var(--text-dim); transition: all 0.2s ease; }
+.tab.active { background: var(--gradient-1); color: white; border-color: transparent; }
+
+.plate-breakdown { background: var(--bg-card-2); border-radius: 12px; padding: 14px; margin-top: 12px; }
+.plate-row { display: flex; align-items: center; justify-content: space-between; padding: 6px 0; border-bottom: 1px solid var(--border); }
+.plate-row:last-child { border-bottom: none; }
+.plate-visual { display: flex; align-items: center; justify-content: center; gap: 4px; margin: 15px 0; flex-wrap: wrap; }
+.plate { background: var(--gradient-1); border-radius: 4px; color: white; font-weight: 700; padding: 4px 8px; font-size: 11px; min-width: 40px; text-align: center; }
+.plate.bar { background: var(--gradient-3); min-width: 60px; }
+
+.header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; padding: 10px 0; }
+.header .greeting { font-size: 14px; color: var(--text-dim); }
+.header .user-name { font-size: 22px; font-weight: 800; }
+.logout-btn { background: var(--bg-card-2); border: 1px solid var(--border); color: var(--text-dim); padding: 8px 12px; border-radius: 10px; font-size: 12px; cursor: pointer; }
+
+.chart-container { background: var(--bg-card); border: 1px solid var(--border); border-radius: 16px; padding: 16px; margin-bottom: 15px; position: relative; height: 280px; }
+
+.pwa-banner { background: var(--gradient-4); border-radius: 16px; padding: 16px; margin-bottom: 15px; display: flex; align-items: center; gap: 12px; cursor: pointer; transition: all 0.2s; }
+.pwa-banner:active { transform: scale(0.98); }
+.pwa-banner .pwa-icon { font-size: 36px; }
+.pwa-banner .pwa-text { flex: 1; }
+.pwa-banner .pwa-title { font-weight: 700; font-size: 14px; }
+.pwa-banner .pwa-sub { font-size: 11px; opacity: 0.9; }
+
+.scanner-zone { border: 2px dashed var(--accent); border-radius: 16px; padding: 30px 20px; text-align: center; background: rgba(255, 107, 53, 0.05); cursor: pointer; transition: all 0.2s; }
+.scanner-zone:hover { background: rgba(255, 107, 53, 0.1); }
+.scanner-zone .scan-icon { font-size: 48px; margin-bottom: 10px; }
+.scanner-preview { max-width: 100%; max-height: 200px; border-radius: 12px; margin: 10px 0; }
+.scan-progress { height: 6px; background: var(--bg-card-2); border-radius: 3px; overflow: hidden; margin: 10px 0; }
+.scan-progress-bar { height: 100%; background: var(--gradient-1); width: 0%; transition: width 0.3s; }
+.recognized-exercise { background: var(--bg-card-2); border-radius: 10px; padding: 12px; margin-bottom: 8px; display: grid; grid-template-columns: 1fr auto auto; gap: 8px; align-items: center; }
+.recognized-exercise input { padding: 8px; font-size: 13px; }
+
+@media (max-width: 400px) {
+  .timer-display { font-size: 60px; }
+  .menu-grid { grid-template-columns: 1fr 1fr; }
+  .stat-grid { grid-template-columns: 1fr 1fr; }
+  .timer-info { grid-template-columns: repeat(2, 1fr); }
+}
+.hidden { display: none !important; }
+.mt-10 { margin-top: 10px; }
+.mt-20 { margin-top: 20px; }
+.fbb-weeks { display: flex; gap: 8px; margin-bottom: 15px; overflow-x: auto; padding-bottom: 5px; }
+.week-btn { flex: 1; padding: 10px 8px; background: var(--bg-card-2); border: 1px solid var(--border); border-radius: 10px; color: var(--text-dim); font-weight: 600; font-size: 13px; cursor: pointer; transition: all 0.2s; white-space: nowrap; }
+.week-btn.active { background: var(--gradient-4); color: white; border-color: transparent; box-shadow: 0 4px 10px rgba(17, 153, 142, 0.3); }
+
+/* Auth screen specific */
+.auth-container { max-width: 400px; margin: 40px auto; text-align: center; }
+.subtitle { color: var(--text-dim); margin-bottom: 20px; }
+.role-tabs { display: flex; gap: 10px; margin-bottom: 20px; background: var(--bg-card-2); padding: 4px; border-radius: 12px; }
+.role-tab { flex: 1; padding: 10px; background: transparent; border: none; color: var(--text-dim); font-weight: 600; cursor: pointer; border-radius: 8px; }
+.role-tab.active { background: var(--gradient-1); color: white; }
+.primary-btn { background: var(--gradient-1); color: white; width: 100%; padding: 14px; border: none; border-radius: 10px; font-weight: 700; margin-top: 10px; cursor: pointer; }
+.secondary-btn { background: transparent; color: var(--text-dim); width: 100%; padding: 14px; border: 1px solid var(--border); border-radius: 10px; font-weight: 600; margin-top: 10px; cursor: pointer; }
+.auth-msg { margin-top: 15px; font-size: 14px; font-weight: 500; }
+.auth-msg.error { color: var(--danger); }
+.auth-msg.success { color: var(--success); }
+/* Фикс для мобильных устройств */
+#authScreen {
+  position: relative;
+  z-index: 1;
+}
+
+#authScreen .auth-container {
+  position: relative;
+  z-index: 10;
+}
+
+#authScreen input,
+#authScreen button,
+#authScreen select {
+  position: relative;
+  z-index: 100;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* Убираем возможные перекрытия */
+.toast-container {
+  pointer-events: none !important;
+}
+
+.toast {
+  pointer-events: auto !important;
+}
+/* Фикс для Android — форма входа кликабельна */
+#authScreen {
+  position: relative !important;
+  z-index: 1 !important;
+}
+
+#authScreen input,
+#authScreen button,
+#authScreen select {
+  position: relative !important;
+  z-index: 100 !important;
+  touch-action: manipulation !important;
+}
+
+body {
+  touch-action: manipulation;
+}
+</style>
+</head>
+<body>
+
+<div class="toast-container" id="toastContainer"></div>
+
+<!-- ЭКРАН ВХОДА -->
+<div id="authScreen" class="screen active">
+  <div class="auth-container">
+    <h1>🔥 Кроссфит Дневник</h1>
+    <p class="subtitle">WOD • FBB • 1ПМ • Прогресс</p>
+
+    <div class="role-tabs">
+      <button class="role-tab active" data-role="athlete">🏋️ Спортсмен</button>
+      <button class="role-tab" data-role="trainer">🧑‍🏫 Тренер</button>
+    </div>
+
+    <div id="loginForm">
+      <input type="email" id="loginEmail" placeholder="Email" autocomplete="username" style="margin-bottom: 10px;">
+      <input type="password" id="loginPassword" placeholder="Пароль" autocomplete="current-password" style="margin-bottom: 10px;">
+      <button id="btnLogin" class="primary-btn">Войти</button>
+      <button id="btnGoRegister" class="secondary-btn">Регистрация</button>
+    </div>
+
+    <div id="registerForm" class="hidden">
+      <input type="text" id="regName" placeholder="Имя" style="margin-bottom: 10px;">
+      <input type="text" id="regSurname" placeholder="Фамилия" style="margin-bottom: 10px;">
+      <select id="regGender" style="margin-bottom: 10px;">
+        <option value="">Пол — Выберите —</option>
+        <option value="male">Мужской</option>
+        <option value="female">Женский</option>
+      </select>
+      <input type="date" id="regBirth" style="margin-bottom: 10px;">
+      <input type="email" id="regEmail" placeholder="Email" style="margin-bottom: 10px;">
+      <input type="password" id="regPassword" placeholder="Пароль (мин. 6 символов)" style="margin-bottom: 10px;">
+      <button id="btnRegister" class="primary-btn">Зарегистрироваться</button>
+      <button id="btnGoLogin" class="secondary-btn">← Назад ко входу</button>
+    </div>
+
+    <div id="authMessage" class="auth-msg"></div>
+  </div>
+</div>
+
+<!-- ГЛАВНОЕ МЕНЮ -->
+<div class="screen" id="homeScreen">
+  <div class="header">
+    <div><div class="greeting">👋 Привет,</div><div class="user-name" id="homeUserName">СПОРТСМЕН</div></div>
+    <button class="logout-btn" onclick="logout()">Выйти</button>
+  </div>
+  <div class="pwa-banner" id="pwaBanner" onclick="installPWA()">
+    <div class="pwa-icon">📲</div>
+    <div class="pwa-text"><div class="pwa-title">Установить на телефон</div><div class="pwa-sub">Работает без интернета</div></div>
+    <div>→</div>
+  </div>
+  <div class="menu-grid">
+    <div class="menu-item hidden" id="trainerMenuItem" onclick="toast('Кабинет тренера в разработке', 'info')"><span class="icon">🧑‍🏫</span><span class="label">Кабинет тренера</span></div>
+    <div class="menu-item" onclick="showScreen('scannerScreen')"><span class="icon">📷</span><span class="label">Сканер от тренера</span></div>
+    <div class="menu-item" onclick="showScreen('wodScreen')"><span class="icon">🏋️</span><span class="label">Кроссфит WOD</span></div>
+    <div class="menu-item" onclick="showScreen('fbbScreen'); initFBB();"><span class="icon">💪</span><span class="label">Функц. бодибилдинг</span></div>
+    <div class="menu-item" onclick="showScreen('timerScreen')"><span class="icon">⏱️</span><span class="label">Интервальный таймер</span></div>
+    <div class="menu-item" onclick="showScreen('calendarScreen'); renderCalendar();"><span class="icon">📅</span><span class="label">Календарь</span></div>
+    <div class="menu-item" onclick="showScreen('progressScreen'); renderProgress();"><span class="icon">📈</span><span class="label">Прогресс</span></div>
+    <div class="menu-item" onclick="showScreen('profileScreen'); loadProfile();"><span class="icon">👤</span><span class="label">Профиль</span></div>
+    <div class="menu-item" onclick="showScreen('recommendationsScreen')"><span class="icon">💬</span><span class="label">Рекомендации</span></div>
+    <div class="menu-item" onclick="showScreen('feedbackScreen')"><span class="icon">📝</span><span class="label">Обратная связь</span></div>
+  </div>
+</div>
+
+<!-- AI СКАНЕР -->
+<div class="screen" id="scannerScreen">
+  <button class="back-btn" onclick="showScreen('homeScreen')">← МЕНЮ</button>
+  <h1>📷 AI-СКАНЕР ТРЕНИРОВОК</h1>
+  <div class="card">
+    <h2>🤖 Сканирование программы от тренера</h2>
+    <p style="color: var(--text-dim); font-size: 13px; margin-bottom: 15px;">Загрузите фото или вставьте текст программы. AI распознает упражнения и подберет рабочие веса на основе ваших максимумов.</p>
+    <div class="tabs">
+      <div class="tab active" onclick="switchScannerMode('photo', this)">📷 Фото</div>
+      <div class="tab" onclick="switchScannerMode('text', this)">📝 Текст</div>
+    </div>
+    <div id="scannerPhotoMode">
+      <div class="scanner-zone" onclick="document.getElementById('scanFileInput').click()">
+        <div class="scan-icon">📸</div>
+        <div style="font-weight: 600; margin-bottom: 5px;">Нажмите для загрузки фото</div>
+      </div>
+      <input type="file" id="scanFileInput" accept="image/*" class="hidden" onchange="handleScanFile(event)">
+      <img id="scanPreview" class="scanner-preview hidden" alt="preview">
+    </div>
+    <div id="scannerTextMode" class="hidden">
+      <div class="form-group"><label>Вставьте текст программы</label><textarea id="scanTextInput" rows="6" placeholder="Например:&#10;Присед 5x5&#10;Жим лежа 4x8"></textarea></div>
+      <button class="btn btn-primary" onclick="parseTextProgram()">🔍 Распознать программу</button>
+    </div>
+    <div id="scanProgressBlock" class="hidden">
+      <div class="scan-progress"><div class="scan-progress-bar" id="scanProgressBar"></div></div>
+      <p style="text-align: center; color: var(--text-dim); font-size: 13px;" id="scanStatus">Распознавание...</p>
+    </div>
+    <div id="scanResults" class="hidden mt-20">
+      <h3>✅ Распознанные упражнения</h3>
+      <div id="recognizedList"></div>
+      <button class="btn btn-success mt-10" onclick="saveScannedProgram()">💾 Сохранить в FBB</button>
+    </div>
+  </div>
+</div>
+
+<!-- ПРОФИЛЬ -->
+<div class="screen" id="profileScreen">
+  <button class="back-btn" onclick="showScreen('homeScreen')">← МЕНЮ</button>
+  <h1>👤 ПРОФИЛЬ СПОРТСМЕНА</h1>
+  <div class="card">
+    <h2>📋 Личные данные</h2>
+    <div class="form-group"><label>Имя</label><input type="text" id="profName"></div>
+    <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px;">
+      <div class="form-group"><label>Возраст</label><input type="number" id="profAge"></div>
+      <div class="form-group"><label>Пол</label><select id="profGender"><option value="male">Мужской</option><option value="female">Женский</option></select></div>
+      <div class="form-group"><label>Рост (см)</label><input type="number" id="profHeight"></div>
+      <div class="form-group"><label>Вес (кг)</label><input type="number" id="profWeight" step="0.1"></div>
+      <div class="form-group"><label>Дата замера</label><input type="date" id="profMeasureDate"></div>
+    </div>
+  </div>
+  <div class="card">
+    <h2>🏋️ Силовые максимумы (1ПМ)</h2>
+    <table><thead><tr><th>Упражнение</th><th>1ПМ, кг</th><th>Дата</th></tr></thead><tbody id="maxTableBody"></tbody></table>
+  </div>
+  <div class="card">
+    <h2>🎯 Калькулятор рабочих весов (% от 1ПМ)</h2>
+    <div class="form-group"><label>Упражнение</label><select id="calcExercise" onchange="updateCalc1RM()"></select></div>
+    <div class="form-group"><label>Формула расчета</label><select id="calcFormula" onchange="calculateWorkingWeight()"><option value="epley">Epley (классика)</option><option value="brzycki">Brzycki</option><option value="lombardi">Lombardi</option><option value="oconner">O'Conner</option><option value="wathan">Wathan</option><option value="average">Среднее (5 формул)</option></select></div>
+    <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px;">
+      <div class="form-group"><label>Ваш 1ПМ (кг)</label><input type="number" id="calc1RM" oninput="calculateWorkingWeight()"></div>
+      <div class="form-group"><label>Процент (%)</label><select id="calcPercent" onchange="calculateWorkingWeight()"><option value="60">60%</option><option value="70">70%</option><option value="80" selected>80%</option><option value="90">90%</option><option value="95">95%</option></select></div>
+    </div>
+    <div class="form-group"><label>Или введите вес и повторы для расчета 1ПМ</label>
+      <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px;">
+        <input type="number" id="calcWeight" placeholder="Вес, кг" oninput="calcFromReps()">
+        <input type="number" id="calcReps" placeholder="Повторы" oninput="calcFromReps()">
+      </div>
+    </div>
+    <div class="card" style="background: var(--bg-card-2); margin-top: 15px;">
+      <div style="text-align: center;"><div style="font-size: 12px; color: var(--text-dim); text-transform: uppercase;">РАБОЧИЙ ВЕС</div><div style="font-size: 42px; font-weight: 800; background: var(--gradient-1); -webkit-background-clip: text; -webkit-text-fill-color: transparent; background-clip: text;" id="calcResult">0</div><div style="font-size: 13px; color: var(--text-dim);">кг (округлено до 2.5 кг)</div></div>
+      <div id="plateBreakdown"></div>
+    </div>
+    <div class="card" style="background: var(--bg-card-2); margin-top: 10px;"><h3>📊 Сравнение формул</h3><div id="formulaComparison"></div></div>
+  </div>
+  <div class="card">
+    <h2>💪 Тесты с собственным весом</h2>
+    <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px;">
+      <div class="form-group"><label>Подтягивания (макс)</label><input type="number" id="testPullups"></div>
+      <div class="form-group"><label>Отжимания (макс)</label><input type="number" id="testPushups"></div>
+      <div class="form-group"><label>Пресс за 1 мин</label><input type="number" id="testAbs"></div>
+      <div class="form-group"><label>Планка (сек)</label><input type="number" id="testPlank"></div>
+    </div>
+  </div>
+  <button class="btn btn-primary" onclick="saveProfile()">💾 Сохранить профиль</button>
+  <div class="btn-row-3 mt-10">
+    <button class="btn btn-danger" onclick="resetProfile()">🔄 Сбросить</button>
+    <button class="btn btn-secondary" onclick="exportData()">📤 Экспорт</button>
+    <button class="btn btn-success" onclick="document.getElementById('importFile').click()">📥 Импорт</button>
+  </div>
+  <input type="file" id="importFile" class="hidden" accept=".json" onchange="importData(event)">
+</div>
+
+<!-- ТАЙМЕР -->
+<div class="screen" id="timerScreen">
+  <button class="back-btn" onclick="showScreen('homeScreen')">← МЕНЮ</button>
+  <h1>⏱️ ИНТЕРВАЛЬНЫЙ ТАЙМЕР</h1>
+  <div class="card" id="timerSetupCard">
+    <h2>⚙️ Параметры тренировки</h2>
+    <div class="timer-mode-toggle">
+      <button class="mode-btn active" onclick="switchTimerMode('digital', this)">🔢 Цифровой</button>
+      <button class="mode-btn" onclick="switchTimerMode('analog', this)">🕐 Аналоговый</button>
+    </div>
+    <div class="timer-settings">
+      <div class="form-group"><label>💪 Работа (мин:сек)</label><div style="display: grid; grid-template-columns: 1fr 1fr; gap: 6px;"><input type="number" id="workMin" value="1" min="0" max="60" placeholder="мин"><input type="number" id="workSec" value="0" min="0" max="59" placeholder="сек"></div></div>
+      <div class="form-group"><label>😴 Отдых (мин:сек)</label><div style="display: grid; grid-template-columns: 1fr 1fr; gap: 6px;"><input type="number" id="restMin" value="1" min="0" max="60" placeholder="мин"><input type="number" id="restSec" value="0" min="0" max="59" placeholder="сек"></div></div>
+      <div class="form-group"><label>🔁 Раундов</label><input type="number" id="rounds" value="8" min="1" max="50"></div>
+      <div class="form-group"><label>🔥 Приготовиться (сек)</label><input type="number" id="prepTime" value="10" min="0" max="60"></div>
+    </div>
+    <div class="volume-control"><span>🔊</span><input type="range" id="volumeSlider" min="0" max="100" value="70" oninput="updateVolumeLabel()"><span id="volumeLabel" style="min-width: 40px; text-align: right;">70%</span></div>
+    <div class="checkbox-row mt-10" onclick="document.getElementById('vibrationToggle').click()"><input type="checkbox" id="vibrationToggle" checked><span>📳 Вибрация на мобильных</span></div>
+    <h3 class="mt-20">🎯 Быстрые пресеты</h3>
+    <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px;">
+      <button class="btn btn-ghost" onclick="setTimerPreset(0,20,0,10,10,10)">Tabata 20/10</button>
+      <button class="btn btn-ghost" onclick="setTimerPreset(0,30,0,30,8,10)">30/30 × 8</button>
+      <button class="btn btn-ghost" onclick="setTimerPreset(0,40,0,20,8,10)">40/20 × 8</button>
+      <button class="btn btn-ghost" onclick="setTimerPreset(1,0,1,0,10,10)">1/1 × 10</button>
+    </div>
+    <button class="btn btn-primary mt-20" onclick="startTimer()">▶ СТАРТ</button>
+  </div>
+  <div class="card hidden" id="timerRunningCard">
+    <div style="text-align: center; margin-bottom: 10px;"><div id="timerPhaseLabel" style="font-size: 14px; color: var(--text-dim); text-transform: uppercase; font-weight: 600;">ПРИГОТОВЬТЕСЬ</div></div>
+    <div id="digitalTimerView"><div class="timer-display" id="timerDisplay">00:10</div></div>
+    <div id="analogTimerView" class="hidden">
+      <div class="analog-clock" id="analogClock"><div class="clock-progress" id="clockProgress"></div><div class="clock-hand hand-minute" id="clockMinuteHand"></div><div class="clock-hand hand-second" id="clockSecondHand"></div><div class="clock-center"></div></div>
+      <div class="timer-display" style="font-size: 32px; margin-top: 10px;" id="analogTimerDisplay">00:10</div>
+    </div>
+    <div class="timer-info">
+      <div class="timer-info-item"><div class="val" id="timerRound">0</div><div class="lbl">Раунд</div></div>
+      <div class="timer-info-item"><div class="val" id="timerTotal">0</div><div class="lbl">Всего</div></div>
+      <div class="timer-info-item"><div class="val" id="timerElapsed">00:00</div><div class="lbl">Прошло</div></div>
+      <div class="timer-info-item"><div class="val" id="timerRemaining">00:00</div><div class="lbl">Осталось</div></div>
+    </div>
+    <div style="height: 6px; background: var(--bg-card-2); border-radius: 3px; overflow: hidden; margin: 15px 0;"><div id="timerProgress" style="height: 100%; background: var(--gradient-1); width: 0%; transition: width 0.3s;"></div></div>
+    <div class="timer-controls">
+      <button class="btn btn-primary" id="timerStartBtn" onclick="toggleTimer()">▶ Старт</button>
+      <button class="btn btn-ghost" onclick="pauseTimer()">⏸ Пауза</button>
+      <button class="btn btn-ghost" onclick="resetTimer()">↺ Сброс</button>
+      <button class="btn btn-danger" onclick="stopTimer()">⏹ Стоп</button>
+    </div>
+  </div>
+  <div class="card hidden" id="timerFinishedCard">
+    <div style="text-align: center; padding: 20px 0;">
+      <div style="font-size: 64px;">🏆</div><h2 style="margin-top: 10px;">ТРЕНИРОВКА ЗАВЕРШЕНА!</h2>
+      <div class="stat-grid mt-20">
+        <div class="stat-card"><div class="val" id="finTime">00:00</div><div class="lbl">Время</div></div>
+        <div class="stat-card"><div class="val" id="finRounds">0</div><div class="lbl">Раундов</div></div>
+        <div class="stat-card"><div class="val" id="finWork">0</div><div class="lbl">Работа, сек</div></div>
+        <div class="stat-card"><div class="val" id="finRest">0</div><div class="lbl">Отдых, сек</div></div>
+      </div>
+      <button class="btn btn-primary mt-10" onclick="repeatTimer()">↻ Повторить</button>
+      <button class="btn btn-success mt-10" onclick="saveTimerResult()">💾 Сохранить в прогресс</button>
+    </div>
+  </div>
+</div>
+<!-- КАЛЕНДАРЬ -->
+<div class="screen" id="calendarScreen">
+  <button class="back-btn" onclick="showScreen('homeScreen')">← МЕНЮ</button>
+  <h1>📅 КАЛЕНДАРЬ</h1>
+  
+  <div class="card">
+    <div class="calendar-header">
+      <button class="btn btn-ghost" style="width: auto; padding: 8px 12px;" onclick="changeMonth(-1)">‹</button>
+      <h2 id="calendarTitle" style="margin: 0; cursor: pointer; user-select: none;" onclick="handleCalendarTitleClick()">Декабрь 2026</h2>
+      <button class="btn btn-ghost" style="width: auto; padding: 8px 12px;" onclick="changeMonth(1)">›</button>
+    </div>
+    <div class="calendar-grid" id="calendarGrid"></div>
+  </div>
+  
+  <div class="card">
+    <h2>🎫 Абонемент</h2>
+    <div class="stat-grid">
+      <div class="stat-card"><div class="val" id="subTotal">0</div><div class="lbl">Всего посещений</div></div>
+      <div class="stat-card"><div class="val" id="subActive">—</div><div class="lbl">Абонемент</div></div>
+      <div class="stat-card"><div class="val" id="subLeft">—</div><div class="lbl">Осталось</div></div>
+      <div class="stat-card"><div class="val" id="subUsed">0</div><div class="lbl">Использовано</div></div>
+    </div>
+    <div class="btn-row">
+      <button class="btn btn-primary" onclick="showSubscriptionModal()">🎫 Купить абонемент</button>
+      <button class="btn btn-ghost" onclick="showEditSubscriptionModal()" style="display: none;">⚙️ Редактировать</button>
+    </div>
+  </div>
+  
+  <div class="card">
+    <h2>📜 История абонементов</h2>
+    <div id="subscriptionHistory"><p style="color: var(--text-dim); font-size: 13px;">Нет абонементов</p></div>
+  </div>
+</div>
+
+<!-- МОДАЛКА АБОНЕМЕНТА -->
+<div class="modal-overlay" id="subscriptionModal">
+  <div class="modal">
+    <h2>🎫 Выбор абонемента</h2>
+    <p style="color: var(--text-dim); font-size: 13px; margin-bottom: 15px;">Выберите тип абонемента для активации:</p>
+    <div class="sub-card" onclick="activateSubscription(8, 'Стандарт')"><div style="display: flex; justify-content: space-between; align-items: center;"><div><div class="sub-visits">8</div><div class="sub-name">Стандарт</div></div><div style="font-size: 24px;">→</div></div></div>
+    <div class="sub-card" onclick="activateSubscription(12, 'Выгодный')"><div style="display: flex; justify-content: space-between; align-items: center;"><div><div class="sub-visits">12</div><div class="sub-name">Выгодный</div></div><div style="font-size: 24px;">→</div></div></div>
+    <button class="btn btn-ghost mt-10" onclick="closeModal('subscriptionModal')">Отмена</button>
+  </div>
+</div>
+
+<!-- МОДАЛКА СКРЫТОГО РЕДАКТИРОВАНИЯ -->
+<div class="modal-overlay" id="editSubscriptionModal">
+  <div class="modal" style="max-width: 500px;">
+    <h2>⚙️ Скрытое редактирование</h2>
+    
+    <div class="card" style="background: var(--bg-card-2); margin-top: 15px;">
+      <h3>🎫 Параметры абонемента</h3>
+      <div class="form-group"><label>Всего посещений</label><input type="number" id="editSubVisits"></div>
+      <div class="form-group"><label>Использовано</label><input type="number" id="editSubUsed" readonly style="opacity: 0.7;"></div>
+      <div class="form-group"><label>Дата окончания</label><input type="date" id="editSubDate"></div>
+    </div>
+
+    <div class="card" style="background: var(--bg-card-2);">
+      <h3>📅 Редактирование дней (<span id="editCalendarMonth"></span>)</h3>
+      <div class="calendar-header" style="margin-bottom: 10px;">
+        <button class="btn btn-ghost" style="width: auto; padding: 4px 8px; font-size: 12px;" onclick="changeEditMonth(-1)">‹</button>
+        <button class="btn btn-ghost" style="width: auto; padding: 4px 8px; font-size: 12px;" onclick="changeEditMonth(1)">›</button>
+      </div>
+      <div class="calendar-grid" id="editCalendarGrid" style="gap: 2px;"></div>
+      <div class="hint" style="margin-top: 8px; font-size: 11px;">💡 Нажмите на день, чтобы отметить или снять тренировку</div>
+    </div>
+
+    <button class="btn btn-primary" onclick="saveEditedSubscription()">💾 Сохранить все изменения</button>
+    <button class="btn btn-ghost mt-10" onclick="closeModal('editSubscriptionModal')">Отмена</button>
+  </div>
+</div>
+
+<!-- ПРОГРЕСС -->
+<div class="screen" id="progressScreen">
+  <button class="back-btn" onclick="showScreen('homeScreen')">← МЕНЮ</button>
+  <h1>📊 ПРОГРЕСС ТРЕНИРОВОК</h1>
+  <div class="tabs">
+    <div class="tab active" onclick="switchProgressTab('overview', this)">📊 Обзор</div>
+    <div class="tab" onclick="switchProgressTab('wod', this)">🏋️ WOD</div>
+    <div class="tab" onclick="switchProgressTab('weights', this)">🏋️ Веса</div>
+    <div class="tab" onclick="switchProgressTab('time', this)">⏱️ Время</div>
+  </div>
+  <div id="progressOverview">
+    <div class="stat-grid">
+      <div class="stat-card"><div class="val" id="statTotal">0</div><div class="lbl">Всего тренировок</div></div>
+      <div class="stat-card"><div class="val" id="statWod">0</div><div class="lbl">Выполнено WOD</div></div>
+      <div class="stat-card"><div class="val" id="statAvg1rm">0 кг</div><div class="lbl">Средний 1ПМ</div></div>
+      <div class="stat-card"><div class="val" id="statStreak">0</div><div class="lbl">Дней подряд</div></div>
+    </div>
+    <div class="card"><h2>🏆 Любимые WOD</h2><div id="favoriteWods"><p style="color: var(--text-dim); font-size: 13px;">Пока нет данных</p></div></div>
+    <div class="chart-container"><canvas id="chart1RM"></canvas></div>
+    <div class="chart-container"><canvas id="chartFrequency"></canvas></div>
+    <div class="chart-container"><canvas id="chartTypes"></canvas></div>
+  </div>
+  <div id="progressWod" class="hidden"><div class="card"><h2>🏋️ История WOD-тренировок</h2><div id="wodHistory"><p style="color: var(--text-dim); font-size: 13px;">Нет данных</p></div></div></div>
+  <div id="progressWeights" class="hidden"><div class="card"><h2>🏋️ Прогресс по весам (1ПМ)</h2><div id="weightsHistory"><p style="color: var(--text-dim); font-size: 13px;">Нет данных</p></div></div></div>
+  <div id="progressTime" class="hidden"><div class="card"><h2>⏱️ Время тренировок</h2><div id="timeHistory"><p style="color: var(--text-dim); font-size: 13px;">Нет данных</p></div></div></div>
+</div>
+
+<!-- WOD -->
+<div class="screen" id="wodScreen">
+  <button class="back-btn" onclick="showScreen('homeScreen')">← МЕНЮ</button>
+  <h1>🏋️ КРОССФИТ WOD</h1>
+  <div class="card">
+    <h2>💡 Легендарные комплексы</h2>
+    <p style="color: var(--text-dim); font-size: 13px; margin-bottom: 15px;">Выберите комплекс, чтобы посмотреть описание и запустить таймер с готовыми параметрами.</p>
+    <div id="wodList"></div>
+  </div>
+  <div class="card"><h2>📊 Моя история WOD</h2><div id="myWodHistory"><p style="color: var(--text-dim); font-size: 13px;">Пока нет выполненных комплексов</p></div></div>
+</div>
+
+<!-- МОДАЛКА WOD ДЕТАЛЕЙ -->
+<div class="modal-overlay" id="wodDetailModal">
+  <div class="modal"><div id="wodDetailContent"></div><button class="btn btn-ghost mt-10" onclick="closeModal('wodDetailModal')">Закрыть</button></div>
+</div>
+
+<!-- FBB -->
+<div id="fbbScreen" class="screen">
+  <button class="back-btn" onclick="showScreen('homeScreen')">← МЕНЮ</button>
+  <h1>💪 ФУНКЦИОНАЛЬНЫЙ БОДИБИЛДИНГ</h1>
+
+  <div class="fbb-stats stat-grid" style="margin-bottom: 15px;">
+    <div class="stat-card"><span id="fbb-total">37</span><small style="display:block;font-size:11px;color:var(--text-dim)">Упражнений</small></div>
+    <div class="stat-card"><span id="fbb-groups">7</span><small style="display:block;font-size:11px;color:var(--text-dim)">Групп мышц</small></div>
+    <div class="stat-card"><span id="fbb-shown">37</span><small style="display:block;font-size:11px;color:var(--text-dim)">Показано</small></div>
+  </div>
+
+  <div class="fbb-filters" style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:15px;">
+    <input type="text" id="fbb-search" placeholder="🔍 Поиск упражнения...">
+    <select id="fbb-muscle">
+      <option value="all">Все группы</option>
+      <option value="legs">🦵 Ноги</option>
+      <option value="back">🔙 Спина</option>
+      <option value="chest">🫁 Грудь</option>
+      <option value="shoulders">🏋️ Плечи</option>
+      <option value="arms">💪 Руки</option>
+      <option value="core">🔥 Кор</option>
+      <option value="functional">⚡ Функциональные</option>
+    </select>
+  </div>
+
+  <div class="fbb-weeks">
+    <button class="week-btn active" data-week="1">Неделя 1</button>
+    <button class="week-btn" data-week="2">Неделя 2</button>
+    <button class="week-btn" data-week="3">Неделя 3</button>
+    <button class="week-btn" data-week="4">Неделя 4</button>
+  </div>
+
+  <div id="fbb-list" class="fbb-list"></div>
+
+  <div class="fbb-actions" style="margin-top:20px;">
+    <button class="btn btn-primary" onclick="saveFBB()">💾 Сохранить тренировку</button>
+  </div>
+</div>
+
+<!-- РЕКОМЕНДАЦИИ -->
+<div class="screen" id="recommendationsScreen">
+  <button class="back-btn" onclick="showScreen('homeScreen')">← МЕНЮ</button>
+  <h1>💬 РЕКОМЕНДАЦИИ</h1>
+  <div id="recommendationsContent"></div>
+</div>
+
+<!-- ОБРАТНАЯ СВЯЗЬ -->
+<div class="screen" id="feedbackScreen">
+  <button class="back-btn" onclick="showScreen('homeScreen')">← МЕНЮ</button>
+  <h1>📝 СООБЩИТЬ ОБ ОШИБКЕ</h1>
+  <div class="card">
+    <p style="color: var(--text-dim); font-size: 13px; margin-bottom: 15px;">Нашли ошибку или есть идея для улучшения? Заполните форму — сообщение будет отправлено разработчику.</p>
+    <div class="form-group"><label>Тип обращения</label><select id="fbType"><option value="bug">🐛 Ошибка / баг</option><option value="feature">✨ Доработка / новая функция</option><option value="idea">💡 Идея / предложение</option><option value="other">📌 Другое</option></select></div>
+    <div class="form-group"><label>Раздел</label><select id="fbSection"><option>Общее</option><option>Авторизация</option><option>Кроссфит WOD</option><option>Функциональный бодибилдинг</option><option>Таймер</option><option>Календарь</option><option>Прогресс</option><option>Профиль</option><option>AI-сканер</option></select></div>
+    <div class="form-group"><label>Тема сообщения</label><input type="text" id="fbSubject"></div>
+    <div class="form-group"><label>Подробное описание</label><textarea id="fbDescription" rows="5"></textarea></div>
+    <div class="form-group"><label>Ваш Email (необязательно)</label><input type="email" id="fbEmail"></div>
+    <div class="btn-row">
+      <button class="btn btn-primary" onclick="sendFeedback()">📤 Отправить</button>
+      <button class="btn btn-danger" onclick="clearFeedback()">🗑️ Очистить</button>
+    </div>
+  </div>
+</div>
+
+<script>
+// ============ ЕДИНЫЙ API СЛОЙ ДЛЯ FIREBASE ============
+// Заменяет mockLocalStorageAPI, теперь все идет через Firestore, но с сохранением localStorage как кэша
+async function apiRequest(endpoint, options = {}) {
+  if (!CURRENT_UID) throw new Error("Пользователь не авторизован");
+  const userRef = db.collection('users').doc(CURRENT_UID);
+
+  try {
+    if (endpoint === '/profile' && options.method === 'PUT') {
+      const data = JSON.parse(options.body);
+      await cloudSaveProfile(data);
+      localStorage.setItem('user_profile', JSON.stringify(data));
+      syncToTrainer();
+      return { message: 'Профиль сохранён!' };
+    }
+    
+    if (endpoint === '/profile') {
+      // Читаем из кэша, который обновляется при pullFromCloud
+      return JSON.parse(localStorage.getItem('user_profile') || '{}');
+    }
+    
+    if (endpoint === '/profile/reset') {
+      localStorage.removeItem('user_profile');
+      await userRef.collection('maxes').doc('main').delete();
+      await userRef.collection('tests').doc('main').delete();
+      return { message: 'Сброшено' };
+    }
+
+    if (endpoint === '/wod' || endpoint === '/fbb' || endpoint === '/workout') {
+      const data = JSON.parse(options.body);
+      await cloudSaveWorkout(data);
+      // Обновляем локальный кэш
+      const history = JSON.parse(localStorage.getItem('workout_history') || '[]');
+      history.unshift({ ...data, date: new Date().toISOString() }); // Добавляем в начало
+      localStorage.setItem('workout_history', JSON.stringify(history));
+      syncToTrainer();
+      return { message: 'Сохранено!', count: 1 };
+    }
+
+    if (endpoint === '/progress/overview') {
+      const history = JSON.parse(localStorage.getItem('workout_history') || '[]');
+      const wods = history.filter(h => h.name);
+      const avg1rm = 80; // Заглушка, можно вычислять из maxes
+      return { total_workouts: history.length, total_wods: wods.length, avg_1rm: avg1rm, streak: 0, favorite_wods: [] };
+    }
+
+    if (endpoint === '/progress/charts') {
+      return { 
+        chart_1rm: [], 
+        chart_frequency: { labels: ['Пн','Вт','Ср','Чт','Пт','Сб','Вс'], data: [0,0,0,0,0,0,0] }, 
+        chart_types: { labels: ['WOD', 'FBB', 'Таймер'], data: [0, 0, 0] } 
+      };
+    }
+
+    if (endpoint === '/progress/weights' || endpoint === '/progress/time' || endpoint === '/wod/history') {
+      return JSON.parse(localStorage.getItem('workout_history') || '[]');
+    }
+
+    return { message: 'OK' };
+  } catch (err) {
+    console.error("API Error:", err);
+    throw err;
+  }
+}
+
+async function apiUpload(endpoint, formData) {
+  // Эмуляция OCR, так как реального бэкенда нет, но структура сохранена
+  return new Promise(resolve => {
+    setTimeout(() => {
+      resolve({ exercises: [{ name: 'Распознанное упражнение', sets: 3, reps: 10, weight: 50 }] });
+    }, 1000);
+  });
+}
+
+let timerInterval = null, timerState = null, audioCtx = null, currentVolume = 0.7, calendarDate = new Date(), charts = {}, timerMode = 'digital', deferredPrompt = null, scannedProgram = [];
+
+const LEGENDARY_WODS = [
+  { id: 'fran', name: 'FRAN', emoji: '⚡', type: 'For Time', timeCap: 0, workMin: 0, workSec: 0, restMin: 0, restSec: 0, rounds: 1, descRu: '21-15-9 Трастеры + Подтягивания', notes: 'Один из самых известных WOD. Держите темп высоким.', exercises: [{ name: 'Трастеры', weight_m: 42.5, weight_f: 29, reps: '21-15-9' }, { name: 'Подтягивания', weight_m: 0, weight_f: 0, reps: '21-15-9' }] },
+  { id: 'helen', name: 'HELEN', emoji: '🌊', type: 'For Time', timeCap: 0, workMin: 0, workSec: 0, restMin: 0, restSec: 0, rounds: 3, descRu: '3 раунда: 200м бег, 30 махов гирей, 30 подтягиваний', notes: 'Гиря 24 кг (муж) / 16 кг (жен).', exercises: [{ name: 'Бег', weight_m: 0, weight_f: 0, reps: '200 м' }, { name: 'Махи гирей', weight_m: 24, weight_f: 16, reps: '30' }, { name: 'Подтягивания', weight_m: 0, weight_f: 0, reps: '30' }] },
+  { id: 'cindy', name: 'CINDY', emoji: '💪', type: 'AMRAP', timeCap: 1200, workMin: 20, workSec: 0, restMin: 0, restSec: 0, rounds: 1, descRu: 'AMRAP 20 мин: 5 подтягиваний, 10 отжиманий, 15 приседаний', notes: 'Классический гимнастический WOD.', exercises: [{ name: 'Подтягивания', weight_m: 0, weight_f: 0, reps: '5' }, { name: 'Отжимания', weight_m: 0, weight_f: 0, reps: '10' }, { name: 'Приседания', weight_m: 0, weight_f: 0, reps: '15' }] },
+  { id: 'diane', name: 'DIANE', emoji: '🔥', type: 'For Time', timeCap: 0, workMin: 0, workSec: 0, restMin: 0, restSec: 0, rounds: 1, descRu: '21-15-9 Становая тяга + Отжимания в стойке', notes: 'Тяжелый WOD. Не округляйте спину.', exercises: [{ name: 'Становая тяга', weight_m: 100, weight_f: 70, reps: '21-15-9' }, { name: 'Отжимания в стойке', weight_m: 0, weight_f: 0, reps: '21-15-9' }] }
+];
+
+const LIFT_EXERCISES = [
+  { id: 'squat', name: 'Присед со штангой на спине' }, { id: 'front_squat', name: 'Фронтальный присед' },
+  { id: 'deadlift', name: 'Становая тяга' }, { id: 'bench', name: 'Жим лёжа' },
+  { id: 'ohp', name: 'Жим стоя' }, { id: 'snatch', name: 'Рывок' }, { id: 'cj', name: 'Толчок' }
+];
+
+const PLATES = [25, 20, 15, 10, 5, 2.5, 1.25, 0.5];
+const BAR_WEIGHT = 20;
+const FORMULAS = { epley: (w, r) => w * (1 + r / 30), brzycki: (w, r) => w * (36 / (37 - r)), lombardi: (w, r) => w * Math.pow(r, 0.10), oconner: (w, r) => w * (1 + 0.025 * r), wathan: (w, r) => w * (100 / (101.3 - 2.67123 * r)) };
+
+function showScreen(id) {
+  document.querySelectorAll('.screen').forEach(s => s.classList.remove('active'));
+  const el = document.getElementById(id);
+  if (el) {
+    el.classList.add('active');
+    window.scrollTo(0, 0);
+    if (id === 'calendarScreen') renderCalendar();
+    if (id === 'wodScreen') renderWodList();
+    if (id === 'fbbScreen') initFBB();
+    if (id === 'recommendationsScreen') renderRecommendations();
+  }
+}
+
+function toast(message, type = 'info') {
+  const container = document.getElementById('toastContainer');
+  const t = document.createElement('div');
+  t.className = `toast ${type}`;
+  const icons = { success: '✅', error: '❌', info: 'ℹ️' };
+  t.innerHTML = `<span>${icons[type] || 'ℹ️'}</span><span>${message}</span>`;
+  container.appendChild(t);
+  setTimeout(() => { t.style.animation = 'slideDown 0.3s ease reverse'; setTimeout(() => t.remove(), 300); }, 3000);
+}
+
+function closeModal(id) { const el = document.getElementById(id); if (el) el.classList.remove('active'); }
+function formatTime(seconds) { const m = Math.floor(seconds / 60); const s = Math.floor(seconds % 60); return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`; }
+
+// ============ АВТОРИЗАЦИЯ (Firebase) ============
+let selectedRole = 'athlete';
+
+document.querySelectorAll('.role-tab').forEach(tab => {
+  tab.addEventListener('click', () => {
+    document.querySelectorAll('.role-tab').forEach(t => t.classList.remove('active'));
+    tab.classList.add('active');
+    selectedRole = tab.dataset.role;
+  });
+});
+
+document.getElementById('btnGoRegister').onclick = () => {
+  document.getElementById('loginForm').classList.add('hidden');
+  document.getElementById('registerForm').classList.remove('hidden');
+};
+document.getElementById('btnGoLogin').onclick = () => {
+  document.getElementById('registerForm').classList.add('hidden');
+  document.getElementById('loginForm').classList.remove('hidden');
+};
+
+function authMsg(text, type) {
+  const el = document.getElementById('authMessage');
+  el.textContent = text; el.className = 'auth-msg ' + (type || '');
+}
+
+async function login() {
+  authMsg('Входим...');
+  const email = document.getElementById('loginEmail').value;
+  const password = document.getElementById('loginPassword').value;
+  if (!email || !password) { authMsg('Введите email и пароль', 'error'); return; }
+  
+  try {
+    const cred = await fbAuth.signInWithEmailAndPassword(email, password);
+    await enterApp(cred.user);
+  } catch (e) { 
+     console.log('❌ Auth error:', e.code, e.message); 
+    const msgs = { 'auth/invalid-email':'Неверный email','auth/user-not-found':'Пользователь не найден', 'auth/wrong-password':'Неверный пароль', 'auth/invalid-credential':'Неверный email или пароль' };
+    authMsg(msgs[e.code] || 'Ошибка входа', 'error'); 
+  }
+}
+
+async function register() {
+  if (selectedRole === 'trainer') { authMsg('Регистрация тренера — только через администратора', 'error'); return; }
+  const name = document.getElementById('regName').value.trim();
+  const email = document.getElementById('regEmail').value.trim();
+  const pass = document.getElementById('regPassword').value;
+  
+  if (!name || !email || pass.length < 6) { authMsg('Заполните имя, email и пароль (мин. 6 символов)', 'error'); return; }
+  authMsg('Создаём аккаунт...');
+  
+  try {
+    const cred = await fbAuth.createUserWithEmailAndPassword(email, pass);
+    CURRENT_UID = cred.user.uid; 
+    CURRENT_ROLE = 'athlete';
+    
+    // Сохраняем профиль в Firestore
+    await db.collection('users').doc(CURRENT_UID).set({
+      name, surname: document.getElementById('regSurname').value,
+      gender: document.getElementById('regGender').value,
+      birth: document.getElementById('regBirth').value,
+      email, role: 'athlete', clientId: CURRENT_UID, createdAt: firebase.firestore.FieldValue.serverTimestamp()
+    });
+    
+    // Стартовые максимумы из памяти пользователя
+    await db.collection('users').doc(CURRENT_UID).collection('maxes').doc('main').set({
+      squat: 90, front_squat: 60, deadlift: 120, bench: 100, ohp: 60, pullups: 18, pushups: 30
+    });
+    
+    await enterApp(cred.user);
+  } catch (e) { 
+    const msgs = { 'auth/email-already-in-use':'Email уже зарегистрирован', 'auth/weak-password':'Пароль слишком короткий' };
+    authMsg(msgs[e.code] || 'Ошибка регистрации', 'error'); 
+  }
+}
+
+async function enterApp(user) {
+  CURRENT_UID = user.uid;
+  localStorage.setItem('cf_current_user', user.uid);
+  localStorage.setItem('client_id', CURRENT_UID);
+  
+  const profSnap = await db.collection('users').doc(user.uid).get();
+  CURRENT_ROLE = profSnap.exists ? (profSnap.data().role || 'athlete') : 'athlete';
+  
+  if (selectedRole === 'trainer' && CURRENT_ROLE !== 'trainer') {
+    await fbAuth.signOut(); authMsg('Этот аккаунт не является тренером', 'error'); return;
+  }
+  
+  await pullFromCloud(); // Загружаем данные из Firestore в кэш
+  
+  const userData = profSnap.exists ? profSnap.data() : {};
+  document.getElementById('homeUserName').textContent = (userData.name || 'СПОРТСМЕН').toUpperCase();
+  document.getElementById('trainerMenuItem').classList.toggle('hidden', CURRENT_ROLE !== 'trainer');
+  
+  authMsg('Вход выполнен!', 'success');
+  setTimeout(() => showScreen('homeScreen'), 500);
+}
+
+function logout() {
+  fbAuth.signOut();
+  CURRENT_UID = null; CURRENT_ROLE = 'athlete';
+  localStorage.removeItem('cf_current_user');
+  showScreen('authScreen'); toast('Вы вышли из системы', 'info');
+}
+
+// Авто-вход при перезагрузке
+fbAuth.onAuthStateChanged(async user => {
+  if (user) { selectedRole = 'athlete'; await enterApp(user); }
+  else if (!CURRENT_UID) { showScreen('authScreen'); }
+});
+
+// Привязка кнопок входа/регистрации
+document.getElementById('btnLogin').onclick = login;
+document.getElementById('btnRegister').onclick = register;
+// Автоматический вход при перезагрузке
+fbAuth.onAuthStateChanged(async user => {
+  if (user) {
+    console.log('👤 Авто-вход:', user.email);
+    await enterApp(user);
+  }
+});
+
+// ============ ПРОФИЛЬ ============
+async function loadProfile() {
+  try {
+    const data = await apiRequest('/profile');
+    document.getElementById('profName').value = data.name || '';
+    document.getElementById('profAge').value = data.age || '';
+    document.getElementById('profGender').value = data.gender || 'male';
+    document.getElementById('profHeight').value = data.height || '';
+    document.getElementById('profWeight').value = data.weight || '';
+    document.getElementById('profMeasureDate').value = data.measure_date || '';
+    
+    const tbody = document.getElementById('maxTableBody'); tbody.innerHTML = '';
+    LIFT_EXERCISES.forEach(ex => {
+      const maxData = data.maxes?.[ex.id] || { weight: '', date: '' };
+      tbody.innerHTML += `<tr><td>${ex.name}</td><td><input type="number" data-ex="${ex.id}" class="max-weight" value="${maxData.weight || ''}" placeholder="0"></td><td><input type="date" data-ex="${ex.id}" class="max-date" value="${maxData.date || ''}"></td></tr>`;
+    });
+    
+    document.getElementById('testPullups').value = data.tests?.pullups || '';
+    document.getElementById('testPushups').value = data.tests?.pushups || '';
+    document.getElementById('testAbs').value = data.tests?.abs || '';
+    document.getElementById('testPlank').value = data.tests?.plank || '';
+    
+    const calcSelect = document.getElementById('calcExercise');
+    calcSelect.innerHTML = '<option value="">— Выберите —</option>' + LIFT_EXERCISES.map(ex => `<option value="${ex.id}">${ex.name}</option>`).join('');
+  } catch (err) { toast('Ошибка загрузки профиля: ' + err.message, 'error'); }
+}
+
+async function saveProfile() {
+  const maxes = {};
+  document.querySelectorAll('.max-weight').forEach(input => {
+    const ex = input.dataset.ex;
+    const dateInput = document.querySelector(`.max-date[data-ex="${ex}"]`);
+    maxes[ex] = { weight: parseFloat(input.value) || 0, date: dateInput.value || new Date().toISOString().split('T')[0] };
+  });
+  
+  const data = {
+    name: document.getElementById('profName').value,
+    age: parseInt(document.getElementById('profAge').value) || null,
+    gender: document.getElementById('profGender').value,
+    height: parseFloat(document.getElementById('profHeight').value) || null,
+    weight: parseFloat(document.getElementById('profWeight').value) || null,
+    measure_date: document.getElementById('profMeasureDate').value || null,
+    maxes: maxes,
+    tests: {
+      pullups: parseInt(document.getElementById('testPullups').value) || 0,
+      pushups: parseInt(document.getElementById('testPushups').value) || 0,
+      abs: parseInt(document.getElementById('testAbs').value) || 0,
+      plank: parseInt(document.getElementById('testPlank').value) || 0
+    }
+  };
+  try {
+    await apiRequest('/profile', { method: 'PUT', body: JSON.stringify(data) });
+    toast('Профиль сохранён в облако!', 'success');
+  } catch (err) { toast('Ошибка сохранения: ' + err.message, 'error'); }
+}
+
+async function resetProfile() {
+  if (!confirm('Сбросить все данные профиля? Это действие нельзя отменить.')) return;
+  try {
+    await apiRequest('/profile/reset', { method: 'POST' });
+    loadProfile();
+    toast('Профиль сброшен', 'info');
+  } catch (err) { toast('Ошибка сброса: ' + err.message, 'error'); }
+}
+
+// ============ КАЛЬКУЛЯТОР 1ПМ ============
+function calcFromReps() {
+  const w = parseFloat(document.getElementById('calcWeight').value);
+  const r = parseInt(document.getElementById('calcReps').value);
+  if (!w || !r || r < 1) {
+    if (!w && !r) { document.getElementById('calc1RM').value = ''; calculateWorkingWeight(); }
+    return;
+  }
+  const formula = document.getElementById('calcFormula').value;
+  let oneRM = formula === 'average' ? Object.values(FORMULAS).reduce((sum, fn) => sum + fn(w, r), 0) / 5 : FORMULAS[formula](w, r);
+  document.getElementById('calc1RM').value = Math.round(oneRM * 2) / 2;
+  calculateWorkingWeight();
+}
+
+function calculateWorkingWeight() {
+  const oneRM = parseFloat(document.getElementById('calc1RM').value) || 0;
+  const percent = parseFloat(document.getElementById('calcPercent').value) || 80;
+  if (oneRM <= 0) {
+    document.getElementById('calcResult').textContent = '0';
+    document.getElementById('plateBreakdown').innerHTML = '';
+    renderFormulaComparison();
+    return;
+  }
+  const rawWeight = oneRM * (percent / 100);
+  const rounded = Math.round(rawWeight / 2.5) * 2.5;
+  document.getElementById('calcResult').textContent = rounded.toFixed(1);
+  renderPlateBreakdown(rounded);
+  renderFormulaComparison();
+}
+
+function renderPlateBreakdown(weight) {
+  const container = document.getElementById('plateBreakdown');
+  if (!weight || weight <= 0) { container.innerHTML = ''; return; }
+  let remainingPerSide = (weight - BAR_WEIGHT) / 2;
+  if (remainingPerSide < -0.01) { container.innerHTML = `<div style="text-align:center; color: var(--danger); font-size: 13px; margin-top: 10px;">⚠️ Вес меньше веса грифа (${BAR_WEIGHT} кг)</div>`; return; }
+  if (remainingPerSide < 0) remainingPerSide = 0;
+
+  const plates = {};
+  PLATES.forEach(p => { while (remainingPerSide >= p - 0.01) { plates[p] = (plates[p] || 0) + 1; remainingPerSide = Math.round((remainingPerSide - p) * 100) / 100; } });
+
+  let html = `<h3 style="margin-top: 10px; font-size: 14px;">🏋️ Раскладка на каждую сторону (гриф ${BAR_WEIGHT} кг)</h3><div class="plate-visual">`;
+  const plateKeys = Object.keys(plates).map(Number).sort((a, b) => b - a);
+  plateKeys.forEach(p => { for (let i = 0; i < plates[p]; i++) html += `<div class="plate">${p}</div>`; });
+  html += `<div class="plate bar">ГРИФ</div>`;
+  plateKeys.forEach(p => { for (let i = 0; i < plates[p]; i++) html += `<div class="plate">${p}</div>`; });
+  html += `</div><div class="plate-breakdown">`;
+  html += `<div class="plate-row"><span>Гриф (штанга)</span><strong>${BAR_WEIGHT} кг</strong></div>`;
+  plateKeys.forEach(p => { html += `<div class="plate-row"><span>Блин ${p} кг × ${plates[p] * 2} шт</span><strong>${(p * plates[p] * 2).toFixed(1)} кг</strong></div>`; });
+  const totalWeight = BAR_WEIGHT + plateKeys.reduce((sum, p) => sum + (p * plates[p] * 2), 0);
+  html += `<div class="plate-row" style="border-top: 2px solid var(--accent); padding-top: 10px; margin-top: 5px;"><strong>ИТОГО:</strong><strong style="color: var(--accent); font-size: 18px;">${totalWeight.toFixed(1)} кг</strong></div></div>`;
+  container.innerHTML = html;
+}
+
+function renderFormulaComparison() {
+  const container = document.getElementById('formulaComparison');
+  const w = parseFloat(document.getElementById('calcWeight').value);
+  const r = parseInt(document.getElementById('calcReps').value);
+  const percent = parseFloat(document.getElementById('calcPercent').value) || 80;
+  if (!w || !r || r < 1) { container.innerHTML = '<p style="color: var(--text-dim); font-size: 13px; text-align: center; padding: 10px 0;">Введите вес и повторы слева, чтобы увидеть сравнение формул</p>'; return; }
+  let html = `<div style="font-size: 12px; color: var(--text-dim); margin-bottom: 8px; text-align: center;">Оценка 1ПМ на основе <strong>${w} кг × ${r}</strong> повт.</div>`;
+  Object.keys(FORMULAS).forEach(key => {
+    const estimated1RM = FORMULAS[key](w, r);
+    const workingWeight = Math.round((estimated1RM * (percent / 100)) / 2.5) * 2.5;
+    html += `<div class="plate-row"><span style="text-transform: capitalize; font-size: 13px;">${key}</span><div style="text-align: right;"><div style="font-weight: 700; color: var(--accent);">${estimated1RM.toFixed(1)} кг</div><div style="font-size: 11px; color: var(--text-dim);">Рабочий (${percent}%): ${workingWeight} кг</div></div></div>`;
+  });
+  container.innerHTML = html;
+}
+
+function updateCalc1RM() {
+  const exId = document.getElementById('calcExercise').value;
+  if (!exId) return;
+  try {
+    const profile = JSON.parse(localStorage.getItem('user_profile') || '{}');
+    if (profile.maxes && profile.maxes[exId] && profile.maxes[exId].weight) {
+      document.getElementById('calc1RM').value = profile.maxes[exId].weight;
+      calculateWorkingWeight();
+    }
+  } catch(e) {}
+}
+
+async function exportData() {
+  try {
+    const profile = await apiRequest('/profile');
+    const history = JSON.parse(localStorage.getItem('workout_history') || '[]');
+    const blob = new Blob([JSON.stringify({ profile, history, exportDate: new Date().toISOString() }, null, 2)], { type: 'application/json' });
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
+    a.download = `crossfit_diary_export_${new Date().toISOString().split('T')[0]}.json`; a.click();
+    toast('Данные экспортированы!', 'success');
+  } catch (err) { toast('Ошибка экспорта: ' + err.message, 'error'); }
+}
+
+function importData(event) {
+  const file = event.target.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = (e) => {
+    try {
+      const data = JSON.parse(e.target.result);
+      if (data.profile) {
+        localStorage.setItem('user_profile', JSON.stringify(data.profile));
+        cloudSaveProfile(data.profile); // Синхронизируем с облаком
+      }
+      if (data.history) localStorage.setItem('workout_history', JSON.stringify(data.history));
+      toast('Данные успешно импортированы!', 'success');
+      loadProfile();
+    } catch (err) { toast('Ошибка чтения файла', 'error'); }
+  };
+  reader.readAsText(file);
+}
+
+// ============ ТАЙМЕР ============
+function initAudio() { if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)(); if (audioCtx.state === 'suspended') audioCtx.resume(); }
+function playBeep(freq = 880, duration = 0.2, type = 'sine') {
+  if (!audioCtx) return;
+  const osc = audioCtx.createOscillator(), gain = audioCtx.createGain();
+  osc.type = type; osc.frequency.value = freq;
+  gain.gain.setValueAtTime(currentVolume, audioCtx.currentTime);
+  gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + duration);
+  osc.connect(gain); gain.connect(audioCtx.destination); osc.start(); osc.stop(audioCtx.currentTime + duration);
+}
+function playStartBeep() { playBeep(1200, 0.3, 'sine'); setTimeout(() => playBeep(1500, 0.3, 'sine'), 300); setTimeout(() => playBeep(1800, 0.5, 'sine'), 600); }
+function playEndBeep() { playBeep(600, 0.4, 'square'); setTimeout(() => playBeep(400, 0.6, 'square'), 400); }
+function playCountdownBeep() { playBeep(800, 0.1, 'sine'); }
+function vibrate(pattern) { if (document.getElementById('vibrationToggle').checked && navigator.vibrate) navigator.vibrate(pattern); }
+function updateVolumeLabel() { currentVolume = document.getElementById('volumeSlider').value / 100; document.getElementById('volumeLabel').textContent = document.getElementById('volumeSlider').value + '%'; }
+
+function switchTimerMode(mode, el) { timerMode = mode; document.querySelectorAll('.timer-mode-toggle .mode-btn').forEach(b => b.classList.remove('active')); el.classList.add('active'); }
+function setTimerPreset(wMin, wSec, rMin, rSec, rounds, prep) {
+  document.getElementById('workMin').value = wMin; document.getElementById('workSec').value = wSec;
+  document.getElementById('restMin').value = rMin; document.getElementById('restSec').value = rSec;
+  document.getElementById('rounds').value = rounds; document.getElementById('prepTime').value = prep;
+  toast('Пресет применен', 'info');
+}
+
+function startTimer() {
+  initAudio();
+  const workSec = parseInt(document.getElementById('workMin').value) * 60 + parseInt(document.getElementById('workSec').value);
+  const restSec = parseInt(document.getElementById('restMin').value) * 60 + parseInt(document.getElementById('restSec').value);
+  const rounds = parseInt(document.getElementById('rounds').value);
+  const prep = parseInt(document.getElementById('prepTime').value);
+  if (workSec <= 0 && restSec <= 0) { toast('Укажите время работы или отдыха', 'error'); return; }
+  timerState = { workSec, restSec, rounds, prep, phase: 'prep', currentRound: 1, timeLeft: prep, totalTime: prep + (workSec + restSec) * rounds, elapsed: 0, running: false, workTotal: 0, restTotal: 0 };
+  document.getElementById('timerSetupCard').classList.add('hidden');
+  document.getElementById('timerRunningCard').classList.remove('hidden');
+  document.getElementById('timerFinishedCard').classList.add('hidden');
+  updateTimerDisplay(); initAnalogClock(); playStartBeep(); vibrate([200, 100, 200]);
+  timerInterval = setInterval(timerTick, 1000); timerState.running = true;
+  document.getElementById('timerStartBtn').textContent = '⏸ Пауза';
+}
+
+function initAnalogClock() {
+  const clock = document.getElementById('analogClock');
+  clock.querySelectorAll('.clock-number').forEach(n => n.remove());
+  if (!timerState) return;
+  const totalPhaseTime = timerState.phase === 'prep' ? timerState.prep : timerState.phase === 'work' ? timerState.workSec : timerState.restSec;
+  const markers = Math.min(12, totalPhaseTime || 12);
+  for (let i = 1; i <= markers; i++) {
+    const angle = (i / markers) * 360 - 90, rad = angle * Math.PI / 180, radius = 105;
+    const num = document.createElement('div'); num.className = 'clock-number'; num.textContent = i;
+    num.style.left = (130 + radius * Math.cos(rad) - 10) + 'px'; num.style.top = (130 + radius * Math.sin(rad) - 10) + 'px';
+    clock.appendChild(num);
+  }
+}
+
+function timerTick() {
+  if (!timerState || !timerState.running) return;
+  timerState.timeLeft--; timerState.elapsed++;
+  if (timerState.phase === 'work') timerState.workTotal++;
+  if (timerState.phase === 'rest') timerState.restTotal++;
+  if (timerState.timeLeft <= 3 && timerState.timeLeft > 0) { playCountdownBeep(); vibrate(100); }
+  if (timerState.timeLeft <= 0) {
+    if (timerState.phase === 'prep') { timerState.phase = 'work'; timerState.timeLeft = timerState.workSec; playStartBeep(); vibrate([300, 100, 300]); initAnalogClock(); }
+    else if (timerState.phase === 'work') {
+      if (timerState.restSec > 0) { timerState.phase = 'rest'; timerState.timeLeft = timerState.restSec; playEndBeep(); vibrate([200, 50, 200]); initAnalogClock(); }
+      else { if (timerState.currentRound >= timerState.rounds) { finishTimer(); return; } timerState.currentRound++; timerState.timeLeft = timerState.workSec; playStartBeep(); vibrate([300, 100, 300]); initAnalogClock(); }
+    } else if (timerState.phase === 'rest') {
+      if (timerState.currentRound >= timerState.rounds) { finishTimer(); return; }
+      timerState.currentRound++; timerState.phase = 'work'; timerState.timeLeft = timerState.workSec; playStartBeep(); vibrate([300, 100, 300]); initAnalogClock();
+    }
+  }
+  updateTimerDisplay();
+}
+
+function updateTimerDisplay() {
+  if (!timerState) return;
+  const timeStr = formatTime(Math.max(0, timerState.timeLeft));
+  document.getElementById('timerDisplay').textContent = timeStr;
+  document.getElementById('analogTimerDisplay').textContent = timeStr;
+  document.getElementById('timerRound').textContent = timerState.currentRound;
+  document.getElementById('timerTotal').textContent = timerState.rounds;
+  document.getElementById('timerElapsed').textContent = formatTime(timerState.elapsed);
+  let totalRemaining = timerState.timeLeft;
+  const roundsLeft = timerState.rounds - timerState.currentRound;
+  if (timerState.phase === 'prep') totalRemaining += (timerState.workSec + timerState.restSec) * timerState.rounds;
+  else if (timerState.phase === 'work') totalRemaining += timerState.restSec + (timerState.workSec + timerState.restSec) * roundsLeft;
+  else if (timerState.phase === 'rest') totalRemaining += (timerState.workSec + timerState.restSec) * roundsLeft;
+  document.getElementById('timerRemaining').textContent = formatTime(totalRemaining);
+  const phaseLabels = { prep: '🔥 ПРИГОТОВЬТЕСЬ', work: '💪 РАБОТА', rest: '😴 ОТДЫХ' };
+  document.getElementById('timerPhaseLabel').textContent = phaseLabels[timerState.phase] || '';
+  const phaseDuration = timerState.phase === 'prep' ? timerState.prep : timerState.phase === 'work' ? timerState.workSec : timerState.restSec;
+  const progress = phaseDuration > 0 ? ((phaseDuration - timerState.timeLeft) / phaseDuration) * 100 : 0;
+  document.getElementById('timerProgress').style.width = progress + '%';
+  const colors = { prep: 'linear-gradient(135deg, #ffdd57 0%, #f7931e 100%)', work: 'linear-gradient(135deg, #ff6b35 0%, #f7931e 100%)', rest: 'linear-gradient(135deg, #00d9ff 0%, #0099ff 100%)' };
+  document.getElementById('timerDisplay').style.background = colors[timerState.phase];
+  document.getElementById('timerDisplay').style.webkitBackgroundClip = 'text';
+  document.getElementById('timerDisplay').style.webkitTextFillColor = 'transparent';
+  document.getElementById('timerDisplay').style.backgroundClip = 'text';
+  if (timerMode === 'analog') {
+    document.getElementById('clockSecondHand').style.transform = `rotate(${progress * 3.6}deg)`;
+    document.getElementById('clockMinuteHand').style.transform = `rotate(${progress * 0.06}deg)`;
+    document.getElementById('clockProgress').style.transform = `rotate(${progress * 3.6}deg)`;
+  }
+  document.getElementById('digitalTimerView').classList.toggle('hidden', timerMode === 'analog');
+  document.getElementById('analogTimerView').classList.toggle('hidden', timerMode === 'digital');
+}
+
+function toggleTimer() { if (!timerState) return; timerState.running = !timerState.running; document.getElementById('timerStartBtn').textContent = timerState.running ? '⏸ Пауза' : '▶ Старт'; }
+function pauseTimer() { if (!timerState) return; timerState.running = false; document.getElementById('timerStartBtn').textContent = '▶ Старт'; }
+function resetTimer() { if (!timerState) return; timerState.timeLeft = timerState.prep; timerState.phase = 'prep'; timerState.currentRound = 1; timerState.elapsed = 0; timerState.workTotal = 0; timerState.restTotal = 0; updateTimerDisplay(); initAnalogClock(); toast('Таймер сброшен', 'info'); }
+function stopTimer() { clearInterval(timerInterval); timerState = null; document.getElementById('timerSetupCard').classList.remove('hidden'); document.getElementById('timerRunningCard').classList.add('hidden'); document.getElementById('timerFinishedCard').classList.add('hidden'); }
+function finishTimer() {
+  clearInterval(timerInterval); playEndBeep(); setTimeout(() => playEndBeep(), 500); vibrate([500, 200, 500, 200, 500]);
+  document.getElementById('finTime').textContent = formatTime(timerState.elapsed);
+  document.getElementById('finRounds').textContent = timerState.currentRound;
+  document.getElementById('finWork').textContent = timerState.workTotal;
+  document.getElementById('finRest').textContent = timerState.restTotal;
+  document.getElementById('timerRunningCard').classList.add('hidden');
+  document.getElementById('timerFinishedCard').classList.remove('hidden');
+  timerState.running = false; timerState.phase = 'done';
+}
+function repeatTimer() { document.getElementById('timerFinishedCard').classList.add('hidden'); document.getElementById('timerSetupCard').classList.remove('hidden'); }
+
+async function saveTimerResult() {
+  try {
+    await apiRequest('/workout', {
+      method: 'POST',
+      body: JSON.stringify({ type: 'timer', workSec: timerState.workSec, restSec: timerState.restSec, rounds: timerState.rounds, totalTime: timerState.elapsed, workTotal: timerState.workTotal, restTotal: timerState.restTotal })
+    });
+    toast('Результат сохранён в облако!', 'success');
+    stopTimer();
+  } catch (err) { toast('Ошибка сохранения: ' + err.message, 'error'); }
+}
+
+// ============ КАЛЕНДАРЬ И АБОНЕМЕНТЫ ============
+let calendarTitleClicks = 0;
+function handleCalendarTitleClick() {
+  calendarTitleClicks++;
+  if (calendarTitleClicks >= 5) {
+    showEditSubscriptionModal();
+    calendarTitleClicks = 0;
+    toast('Режим скрытого редактирования активирован!', 'info');
+  } else if (calendarTitleClicks >= 3) {
+    toast(`Еще ${5 - calendarTitleClicks} нажатий для режима редактирования...`, 'info');
+  }
+}
+
+function selectCalendarDay(year, month, day) {
+  const dateStr = `${year}-${String(month + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+  const sub = JSON.parse(localStorage.getItem('subscription') || '{"total": 0, "used": 0, "endDate": "", "type":"Стандарт"}');
+  let workoutDates = JSON.parse(localStorage.getItem('calendar_workouts') || '[]');
+
+  if (workoutDates.includes(dateStr)) {
+    toast('Тренировка уже отмечена. Для отмены используйте скрытое редактирование (5 кликов на заголовок)', 'info');
+    return;
+  }
+
+  if (sub.total > sub.used) {
+    workoutDates.push(dateStr);
+    sub.used++;
+    localStorage.setItem('calendar_workouts', JSON.stringify(workoutDates));
+    localStorage.setItem('subscription', JSON.stringify(sub));
+    cloudSaveCalendar();
+    cloudSaveSubscription(sub);
+    renderCalendar();
+    toast(`Тренировка отмечена! Осталось: ${sub.total - sub.used} посещений`, 'success');
+  } else {
+    toast('Нет свободных посещений в абонементе!', 'error');
+  }
+}
+
+let editCalendarDate = new Date();
+function changeEditMonth(delta) {
+  editCalendarDate.setMonth(editCalendarDate.getMonth() + delta);
+  renderEditCalendar();
+}
+
+function renderEditCalendar() {
+  const year = editCalendarDate.getFullYear();
+  const month = editCalendarDate.getMonth();
+  const monthNames = ['Январь', 'Февраль', 'Март', 'Апрель', 'Май', 'Июнь', 'Июль', 'Август', 'Сентябрь', 'Октябрь', 'Ноябрь', 'Декабрь'];
+  document.getElementById('editCalendarMonth').textContent = `${monthNames[month]} ${year}`;
+
+  const firstDay = new Date(year, month, 1);
+  const lastDay = new Date(year, month + 1, 0);
+  const startWeekday = (firstDay.getDay() + 6) % 7;
+  const daysInMonth = lastDay.getDate();
+
+  const grid = document.getElementById('editCalendarGrid');
+  grid.innerHTML = '';
+  ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'].forEach(d => {
+    const el = document.createElement('div'); el.className = 'cal-day-name'; el.textContent = d; grid.appendChild(el);
+  });
+  for (let i = 0; i < startWeekday; i++) {
+    const el = document.createElement('div'); el.className = 'cal-day empty'; grid.appendChild(el);
+  }
+
+  const workoutDates = JSON.parse(localStorage.getItem('calendar_workouts') || '[]');
+
+  for (let day = 1; day <= daysInMonth; day++) {
+    const el = document.createElement('div'); el.className = 'cal-day'; el.textContent = day; el.style.cursor = 'pointer';
+    const dateStr = `${year}-${String(month + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    if (workoutDates.includes(dateStr)) { el.classList.add('has-workout'); } else { el.style.opacity = '0.4'; }
+    el.onclick = () => toggleEditCalendarDay(year, month, day, el, dateStr);
+    grid.appendChild(el);
+  }
+}
+
+function toggleEditCalendarDay(year, month, day, el, dateStr) {
+  let workoutDates = JSON.parse(localStorage.getItem('calendar_workouts') || '[]');
+  const sub = JSON.parse(localStorage.getItem('subscription') || '{"total": 0, "used": 0, "endDate": "", "type":"Стандарт"}');
+
+  if (workoutDates.includes(dateStr)) {
+    workoutDates = workoutDates.filter(d => d !== dateStr);
+    sub.used = Math.max(0, sub.used - 1);
+    el.classList.remove('has-workout');
+    el.style.opacity = '0.4';
+  } else {
+    if (sub.total > sub.used) {
+      workoutDates.push(dateStr);
+      sub.used++;
+      el.classList.add('has-workout');
+      el.style.opacity = '1';
+    } else {
+      toast('Лимит посещений исчерпан. Увеличьте "Всего посещений" выше.', 'error');
+      return;
+    }
+  }
+  localStorage.setItem('calendar_workouts', JSON.stringify(workoutDates));
+  localStorage.setItem('subscription', JSON.stringify(sub));
+  document.getElementById('editSubUsed').value = sub.used;
+}
+
+function showEditSubscriptionModal() {
+  const sub = JSON.parse(localStorage.getItem('subscription') || '{"total": 0, "used": 0, "endDate": "", "type":"Стандарт"}');
+  document.getElementById('editSubVisits').value = sub.total || 0;
+  document.getElementById('editSubUsed').value = sub.used || 0;
+  document.getElementById('editSubDate').value = sub.endDate || '';
+  editCalendarDate = new Date();
+  renderEditCalendar();
+  document.getElementById('editSubscriptionModal').classList.add('active');
+}
+
+async function saveEditedSubscription() {
+  const sub = JSON.parse(localStorage.getItem('subscription') || '{"total": 0, "used": 0, "endDate": "", "type":"Стандарт"}');
+  sub.total = parseInt(document.getElementById('editSubVisits').value) || 0;
+  if (sub.used > sub.total) sub.used = sub.total;
+  else sub.endDate = document.getElementById('editSubDate').value;
+  
+  localStorage.setItem('subscription', JSON.stringify(sub));
+  await cloudSaveSubscription(sub);
+  closeModal('editSubscriptionModal');
+  renderCalendar();
+  toast('Все изменения успешно сохранены и синхронизированы!', 'success');
+}
+
+async function renderCalendar() {
+  const year = calendarDate.getFullYear();
+  const month = calendarDate.getMonth();
+  const monthNames = ['Январь', 'Февраль', 'Март', 'Апрель', 'Май', 'Июнь', 'Июль', 'Август', 'Сентябрь', 'Октябрь', 'Ноябрь', 'Декабрь'];
+  document.getElementById('calendarTitle').textContent = `${monthNames[month]} ${year}`;
+  
+  const firstDay = new Date(year, month, 1);
+  const lastDay = new Date(year, month + 1, 0);
+  const startWeekday = (firstDay.getDay() + 6) % 7;
+  const daysInMonth = lastDay.getDate();
+  
+  const grid = document.getElementById('calendarGrid');
+  grid.innerHTML = '';
+  ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'].forEach(d => {
+    const el = document.createElement('div'); el.className = 'cal-day-name'; el.textContent = d; grid.appendChild(el);
+  });
+  for (let i = 0; i < startWeekday; i++) {
+    const el = document.createElement('div'); el.className = 'cal-day empty'; grid.appendChild(el);
+  }
+  
+  const today = new Date();
+  const workoutDates = JSON.parse(localStorage.getItem('calendar_workouts') || '[]');
+  const sub = JSON.parse(localStorage.getItem('subscription') || '{"total": 0, "used": 0, "endDate": "", "type":"Стандарт"}');
+  const remainingVisits = Math.max(0, (sub.total || 0) - (sub.used || 0));
+  
+  for (let day = 1; day <= daysInMonth; day++) {
+    const el = document.createElement('div'); el.className = 'cal-day'; el.textContent = day;
+    const dateStr = `${year}-${String(month + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    if (today.getFullYear() === year && today.getMonth() === month && today.getDate() === day) el.classList.add('today');
+    if (workoutDates.includes(dateStr)) {
+      el.classList.add('has-workout');
+      el.innerHTML = `${day}<div style="position:absolute;top:2px;right:3px;font-size:9px;color:var(--success);font-weight:700;">ост. ${remainingVisits}</div>`;
+    }
+    el.onclick = () => selectCalendarDay(year, month, day);
+    grid.appendChild(el);
+  }
+  
+  document.getElementById('subTotal').textContent = sub.total || 0;
+  document.getElementById('subUsed').textContent = sub.used || 0;
+  document.getElementById('subLeft').textContent = remainingVisits;
+  const todayStr = new Date().toISOString().split('T')[0];
+  document.getElementById('subActive').textContent = (sub.endDate && sub.endDate >= todayStr && sub.total > sub.used) ? (sub.type || 'Активен') : '—';
+}
+
+function changeMonth(delta) { calendarDate.setMonth(calendarDate.getMonth() + delta); renderCalendar(); }
+function showSubscriptionModal() { document.getElementById('subscriptionModal').classList.add('active'); }
+function activateSubscription(visits, type) {
+  const sub = { total: visits, used: 0, endDate: new Date(Date.now() + 30*24*60*60*1000).toISOString().split('T')[0], type: type };
+  localStorage.setItem('subscription', JSON.stringify(sub));
+  cloudSaveSubscription(sub);
+  closeModal('subscriptionModal');
+  renderCalendar();
+  toast(`Абонемент "${type}" на ${visits} посещений активирован!`, 'success');
+}
+
+// ============ ПРОГРЕСС ============
+function switchProgressTab(tab, el) {
+  document.querySelectorAll('#progressScreen .tab').forEach(t => t.classList.remove('active')); el.classList.add('active');
+  ['overview', 'wod', 'weights', 'time'].forEach(t => document.getElementById('progress' + t.charAt(0).toUpperCase() + t.slice(1)).classList.add('hidden'));
+  document.getElementById('progress' + tab.charAt(0).toUpperCase() + tab.slice(1)).classList.remove('hidden');
+}
+
+async function renderProgress() {
+  try {
+    const overview = await apiRequest('/progress/overview');
+    const chartsData = await apiRequest('/progress/charts');
+    const weights = await apiRequest('/progress/weights');
+    
+    document.getElementById('statTotal').textContent = overview.total_workouts || 0;
+    document.getElementById('statWod').textContent = overview.total_wods || 0;
+    document.getElementById('statAvg1rm').textContent = (overview.avg_1rm || 0) + ' кг';
+    document.getElementById('statStreak').textContent = overview.streak || 0;
+    
+    const favWods = overview.favorite_wods || [];
+    document.getElementById('favoriteWods').innerHTML = favWods.length > 0 ? favWods.map(w => `<div class="plate-row"><span>${w.name}</span><strong>${w.count} раз</strong></div>`).join('') : '<p style="color: var(--text-dim); font-size: 13px;">Пока нет данных</p>';
+    
+    document.getElementById('wodHistory').innerHTML = weights.filter(w => w.name).slice(0, 10).map(w => `<div class="plate-row"><div><div style="font-weight: 600;">${w.name}</div><div style="font-size: 11px; color: var(--text-dim);">${new Date(w.date).toLocaleDateString('ru')}</div></div><div style="text-align: right;"><div style="font-weight: 700; color: var(--accent);">${w.time || '—'}</div><div style="font-size: 11px; color: var(--text-dim);">${w.rounds || 0} раундов</div></div></div>`).join('') || '<p style="color: var(--text-dim); font-size: 13px;">Нет данных</p>';
+    
+    document.getElementById('weightsHistory').innerHTML = weights.filter(w => w.exercises || w.exercise).map(w => {
+  if (w.exercises && Array.isArray(w.exercises)) {
+    return w.exercises.map(ex => `<div class="plate-row"><span>${ex.name}</span><strong>${ex.weight || 0} кг <span style="color: var(--text-dim); font-size: 11px;">(${new Date(w.date).toLocaleDateString('ru')})</span></strong></div>`).join('');
+  }
+  return `<div class="plate-row"><span>${w.exercise}</span><strong>${w.weight} кг <span style="color: var(--text-dim); font-size: 11px;">(${w.date || '—'})</span></strong></div>`;
+}).join('') || '<p style="color: var(--text-dim); font-size: 13px;">Нет данных</p>';
+    document.getElementById('timeHistory').innerHTML = weights.filter(w => w.type === 'timer').map(w => `<div class="plate-row"><div><div style="font-weight: 600;">Интервальная</div><div style="font-size: 11px; color: var(--text-dim);">${new Date(w.date).toLocaleDateString('ru')}</div></div><div style="text-align: right;"><div style="font-weight: 700; color: var(--accent-3);">${formatTime(w.totalTime || 0)}</div></div></div>`).join('') || '<p style="color: var(--text-dim); font-size: 13px;">Нет данных</p>';
+    
+    renderChartsFromServer(chartsData);
+  } catch (err) { toast('Ошибка загрузки прогресса: ' + err.message, 'error'); }
+}
+
+function renderChartsFromServer(chartsData) {
+  Object.values(charts).forEach(c => c?.destroy?.()); charts = {};
+  const chartOptions = { responsive: true, maintainAspectRatio: false, plugins: { legend: { labels: { color: '#a0a8c8', font: { size: 11 } } } }, scales: { x: { ticks: { color: '#a0a8c8' }, grid: { color: 'rgba(42, 49, 88, 0.5)' } }, y: { ticks: { color: '#a0a8c8' }, grid: { color: 'rgba(42, 49, 88, 0.5)' } } } };
+  
+  charts.chart1RM = new Chart(document.getElementById('chart1RM').getContext('2d'), {
+    type: 'bar', data: { labels: chartsData.chart_1rm.length ? chartsData.chart_1rm.map(e => e.name) : ['Нет данных'], datasets: [{ label: '1ПМ, кг', data: chartsData.chart_1rm.length ? chartsData.chart_1rm.map(e => e.weight) : [0], backgroundColor: 'rgba(255, 107, 53, 0.7)', borderColor: '#ff6b35', borderWidth: 2, borderRadius: 8 }] },
+    options: { ...chartOptions, plugins: { ...chartOptions.plugins, title: { display: true, text: '💪 Динамика 1ПМ', color: '#fff', font: { size: 14 } } } }
+  });
+  
+  charts.chartFreq = new Chart(document.getElementById('chartFrequency').getContext('2d'), {
+    type: 'line', data: { labels: chartsData.chart_frequency.labels, datasets: [{ label: 'Тренировок', data: chartsData.chart_frequency.data, borderColor: '#00d9ff', backgroundColor: 'rgba(0, 217, 255, 0.2)', fill: true, tension: 0.4, pointBackgroundColor: '#00d9ff', pointRadius: 5 }] },
+    options: { ...chartOptions, plugins: { ...chartOptions.plugins, title: { display: true, text: '📊 Частота тренировок по дням', color: '#fff', font: { size: 14 } } } }
+  });
+  
+  const typeColors = ['#ff6b35', '#00d9ff', '#00e676', '#ffdd57', '#764ba2', '#38ef7d', '#ff3860'];
+  charts.chartTypes = new Chart(document.getElementById('chartTypes').getContext('2d'), {
+    type: 'doughnut', data: { labels: chartsData.chart_types.labels.length ? chartsData.chart_types.labels : ['Нет данных'], datasets: [{ data: chartsData.chart_types.data.length ? chartsData.chart_types.data : [1], backgroundColor: chartsData.chart_types.labels.length ? typeColors.slice(0, chartsData.chart_types.labels.length) : ['#2a3158'], borderColor: '#151a3a', borderWidth: 2 }] },
+    options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { position: 'bottom', labels: { color: '#a0a8c8', font: { size: 11 }, padding: 10 } }, title: { display: true, text: '🏋️ Распределение типов тренировок', color: '#fff', font: { size: 14 } } } }
+  });
+}
+
+// ============ WOD ============
+function renderWodList() {
+  document.getElementById('wodList').innerHTML = LEGENDARY_WODS.map(wod => `<div class="wod-card" onclick="showWodDetail('${wod.id}')"><div class="wod-name">${wod.emoji} ${wod.name}</div><div class="wod-desc">${wod.descRu}</div><div class="wod-meta"><span>⏱️ ${wod.type}</span><span>🔁 ${wod.rounds} раунд(а/ов)</span></div></div>`).join('');
+}
+
+function showWodDetail(id) {
+  const wod = LEGENDARY_WODS.find(w => w.id === id); if (!wod) return;
+  document.getElementById('wodDetailContent').innerHTML = `
+    <div style="text-align: center; margin-bottom: 15px;"><div style="font-size: 48px;">${wod.emoji}</div><h2 style="background: var(--gradient-1); -webkit-background-clip: text; -webkit-text-fill-color: transparent; background-clip: text;">${wod.name}</h2></div>
+    <div class="card" style="background: var(--bg-card-2);"><h3>📋 Описание</h3><p style="color: var(--text-dim); font-size: 14px; line-height: 1.6;">${wod.descRu}</p></div>
+    <div class="card" style="background: var(--bg-card-2);"><h3>💡 Заметки</h3><p style="color: var(--text-dim); font-size: 14px; line-height: 1.6;">${wod.notes || 'Нет заметок'}</p></div>
+    <div class="stat-grid"><div class="stat-card"><div class="val">${wod.type}</div><div class="lbl">Тип</div></div><div class="stat-card"><div class="val">${wod.rounds}</div><div class="lbl">Раундов</div></div></div>
+    <button class="btn btn-primary" onclick="startWodTimer('${wod.id}')">▶ Запустить таймер</button>
+    <button class="btn btn-success mt-10" onclick="recordWodResult('${wod.id}')">🏆 Записать результат</button>`;
+  document.getElementById('wodDetailModal').classList.add('active');
+}
+
+function startWodTimer(id) {
+  const wod = LEGENDARY_WODS.find(w => w.id === id); if (!wod) return;
+  closeModal('wodDetailModal'); showScreen('timerScreen');
+  document.getElementById('workMin').value = wod.workMin; document.getElementById('workSec').value = wod.workSec;
+  document.getElementById('restMin').value = wod.restMin; document.getElementById('restSec').value = wod.restSec;
+  document.getElementById('rounds').value = wod.rounds; document.getElementById('prepTime').value = 10;
+  if (wod.type === 'AMRAP') { document.getElementById('workMin').value = Math.floor(wod.timeCap / 60); document.getElementById('workSec').value = wod.timeCap % 60; document.getElementById('rounds').value = 1; }
+  toast(`Таймер настроен для ${wod.name}`, 'info');
+}
+
+async function recordWodResult(id) {
+  const wod = LEGENDARY_WODS.find(w => w.id === id); if (!wod) return;
+  const time = prompt(`Ваш результат для ${wod.name} (время в формате М:СС или кол-во раундов):`); if (!time) return;
+  const rounds = prompt('Количество полных раундов (если применимо):', '1');
+  try {
+    await apiRequest('/wod', { method: 'POST', body: JSON.stringify({ name: wod.name, time: time, rounds: parseInt(rounds) || 0 }) });
+    closeModal('wodDetailModal');
+    toast(`Результат ${wod.name} сохранён в облако!`, 'success');
+  } catch (err) { toast('Ошибка сохранения: ' + err.message, 'error'); }
+}
+
+// ============ FBB (ФУНКЦИОНАЛЬНЫЙ БОДИБИЛДИНГ) ============
+const FBB_EXERCISES = [
+  {id:1,  name:"Приседания со штангой на спине", muscle:"legs",      inv:"Штанга",         weight:"65–80 кг"},
+  {id:2,  name:"Фронтальные приседания",         muscle:"legs",      inv:"Штанга",         weight:"45–55 кг"},
+  {id:3,  name:"Становая тяга",                  muscle:"legs",      inv:"Штанга",         weight:"90–110 кг"},
+  {id:4,  name:"Румынская тяга",                 muscle:"legs",      inv:"Штанга/гантели", weight:"60–80 кг"},
+  {id:5,  name:"Болгарские сплит-приседания",    muscle:"legs",      inv:"Гантели",        weight:"12–18 кг"},
+  {id:6,  name:"Зашагивания на тумбу",           muscle:"legs",      inv:"Гантели+тумба",  weight:"10–16 кг"},
+  {id:7,  name:"Гоблет-приседания",              muscle:"legs",      inv:"Гиря",           weight:"16–24 кг"},
+  {id:8,  name:"Подтягивания широким хватом",    muscle:"back",      inv:"Турник",         weight:"макс 18"},
+  {id:9,  name:"Подтягивания обратным хватом",   muscle:"back",      inv:"Турник",         weight:"6–10 повт"},
+  {id:10, name:"Тяга штанги в наклоне",          muscle:"back",      inv:"Штанга",         weight:"50–70 кг"},
+  {id:11, name:"Тяга гантели в наклоне",         muscle:"back",      inv:"Гантели",        weight:"18–27 кг"},
+  {id:12, name:"Тяга гири к подбородку",         muscle:"back",      inv:"Гиря",           weight:"16–20 кг"},
+  {id:13, name:"Жим лёжа",                       muscle:"chest",     inv:"Штанга+скамья",  weight:"70–90 кг"},
+  {id:14, name:"Жим гантелей на наклонной",      muscle:"chest",     inv:"Гантели+скамья", weight:"18–25 кг"},
+  {id:15, name:"Отжимания на брусьях",           muscle:"chest",     inv:"Брусья",         weight:"+0–15 кг"},
+  {id:16, name:"Отжимания от пола",              muscle:"chest",     inv:"—",              weight:"макс 30"},
+  {id:17, name:"Жим швунгом",                    muscle:"chest",     inv:"Штанга",         weight:"45–55 кг"},
+  {id:18, name:"Жим стоя (армейский)",           muscle:"shoulders", inv:"Штанга",         weight:"45–55 кг"},
+  {id:19, name:"Жим гантелей сидя",              muscle:"shoulders", inv:"Гантели",        weight:"12–18 кг"},
+  {id:20, name:"Махи гантелями в стороны",       muscle:"shoulders", inv:"Гантели",        weight:"5–10 кг"},
+  {id:21, name:"Шраги со штангой",               muscle:"shoulders", inv:"Штанга",         weight:"80–100 кг"},
+  {id:22, name:"Подъём штанги на бицепс",        muscle:"arms",      inv:"Штанга",         weight:"30–40 кг"},
+  {id:23, name:"Подъём гантелей на бицепс",      muscle:"arms",      inv:"Гантели",        weight:"10–16 кг"},
+  {id:24, name:"Молотки с гантелями",            muscle:"arms",      inv:"Гантели",        weight:"10–16 кг"},
+  {id:25, name:"Французский жим",                muscle:"arms",      inv:"Штанга/гант",    weight:"15–25 кг"},
+  {id:26, name:"Разгибания на трицепс",          muscle:"arms",      inv:"Гантель",        weight:"10–18 кг"},
+  {id:27, name:"Отжимания узким хватом",         muscle:"arms",      inv:"—",              weight:"макс 25"},
+  {id:28, name:"Подъём ног в висе (T2B)",        muscle:"core",      inv:"Турник",         weight:"—"},
+  {id:29, name:"V-ups",                          muscle:"core",      inv:"—",              weight:"—"},
+  {id:30, name:"Ситапы",                         muscle:"core",      inv:"Медбол 9 кг",    weight:"9 кг"},
+  {id:31, name:"Русские скручивания",            muscle:"core",      inv:"Медбол 9 кг",    weight:"9 кг"},
+  {id:32, name:"Планка",                         muscle:"core",      inv:"—",              weight:"сек"},
+  {id:33, name:"Махи гирей (swing)",             muscle:"functional",inv:"Гиря",           weight:"16–24 кг"},
+  {id:34, name:"Броски медбола в стену",         muscle:"functional",inv:"Медбол 9 кг",    weight:"9 кг"},
+  {id:35, name:"Берпи",                          muscle:"functional",inv:"—",              weight:"—"},
+  {id:36, name:"Прогулка фермера",               muscle:"functional",inv:"Гири/гантели",   weight:"20–32 кг"},
+  {id:37, name:"Скакалка двойная",               muscle:"functional",inv:"Скакалка",       weight:"—"}
+];
+
+const FBB_PROGRAM = {
+  1: { "День 1 (Ноги + Кор)": [1, 4, 5, 28, 32], "День 2 (Грудь + Спина)": [13, 8, 14, 10, 24], "День 3 (Функционал + Плечи)": [33, 18, 36, 16, 29] },
+  2: { "День 1 (Ноги + Кор)": [2, 6, 7, 30, 32], "День 2 (Грудь + Спина)": [15, 9, 11, 20, 23], "День 3 (Функционал + Руки)": [35, 17, 34, 25, 22] },
+  3: { "День 1 (Ноги + Спина)": [3, 1, 10, 31, 28], "День 2 (Грудь + Плечи)": [13, 19, 8, 20, 26], "День 3 (Функционал + Кор)": [33, 18, 37, 16, 36] },
+  4: { "День 1 (Ноги + Кор)": [4, 2, 6, 29, 32], "День 2 (Спина + Руки)": [11, 14, 9, 24, 25], "День 3 (Функционал + Full Body)": [3, 35, 34, 27, 30] }
+};
+
+let currentFBBWeek = 1;
+
+function renderFBB() {
+  const list = document.getElementById('fbb-list');
+  if (!list) return;
+  const search = (document.getElementById('fbb-search')?.value || '').toLowerCase();
+  const muscle = document.getElementById('fbb-muscle')?.value || 'all';
+  const weekPlan = FBB_PROGRAM[currentFBBWeek];
+  if (!weekPlan) return;
+
+  let html = '', totalShown = 0;
+  for (const [dayName, exerciseIds] of Object.entries(weekPlan)) {
+    const filteredIds = exerciseIds.filter(id => {
+      const ex = FBB_EXERCISES.find(e => e.id === id);
+      if (!ex) return false;
+      return ex.name.toLowerCase().includes(search) && (muscle === 'all' || ex.muscle === muscle);
+    });
+
+    if (filteredIds.length > 0) {
+      html += `<div style="margin: 20px 0 10px 0; padding: 8px 12px; background: var(--gradient-2); border-radius: 8px; font-weight: 700; font-size: 14px; color: white;">${dayName}</div>`;
+      filteredIds.forEach(id => {
+        const ex = FBB_EXERCISES.find(e => e.id === id);
+        totalShown++;
+        html += `<div class="fbb-card" data-id="${ex.id}" data-day="${dayName}" style="background:var(--bg-card);border:1px solid var(--border);border-radius:12px;padding:14px;margin-bottom:10px;">
+          <div style="font-weight:600;margin-bottom:4px;">${ex.name}</div>
+          <div style="font-size:12px;color:var(--text-dim);margin-bottom:8px;"><span>🏋️ ${ex.inv}</span> | <span>⚖️ ${ex.weight}</span></div>
+          <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px;">
+            <input type="number" placeholder="Подх." min="1" class="fbb-sets">
+            <input type="number" placeholder="Повт." min="1" class="fbb-reps">
+            <input type="number" placeholder="Вес" step="2.5" min="0" class="fbb-weight">
+          </div>
+        </div>`;
+      });
+    }
+  }
+  if (totalShown === 0) html = '<p style="text-align:center;color:var(--text-dim);padding:20px;">Ничего не найдено. Попробуйте изменить фильтры.</p>';
+  list.innerHTML = html;
+  document.getElementById('fbb-shown').textContent = totalShown;
+}
+
+function initFBB() {
+  const search = document.getElementById('fbb-search');
+  const muscle = document.getElementById('fbb-muscle');
+  if (search) { search.removeEventListener('input', renderFBB); search.addEventListener('input', renderFBB); }
+  if (muscle) { muscle.removeEventListener('change', renderFBB); muscle.addEventListener('change', renderFBB); }
+  
+  document.querySelectorAll('.week-btn').forEach(btn => {
+    btn.onclick = () => {
+      document.querySelectorAll('.week-btn').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      currentFBBWeek = parseInt(btn.dataset.week);
+      renderFBB();
+    };
+  });
+  renderFBB();
+}
+
+async function saveFBB() {
+  const cards = document.querySelectorAll('.fbb-card');
+  const dataArr = [];
+  cards.forEach(card => {
+    const sets = card.querySelector('.fbb-sets').value;
+    const reps = card.querySelector('.fbb-reps').value;
+    const weight = card.querySelector('.fbb-weight').value;
+    if (sets || reps || weight) {
+      dataArr.push({ id: card.dataset.id, day: card.dataset.day, name: card.querySelector('div').textContent, sets: parseInt(sets) || null, reps: parseInt(reps) || null, weight: parseFloat(weight) || null });
+    }
+  });
+  if (dataArr.length === 0) { toast('Заполните хотя бы одно упражнение!', 'error'); return; }
+  try {
+    await apiRequest('/fbb', { method: 'POST', body: JSON.stringify({ week: currentFBBWeek, exercises: dataArr }) });
+    toast(`✅ Сохранено ${dataArr.length} упражнений за Неделю ${currentFBBWeek} в облако!`, 'success');
+  } catch (err) { toast('Ошибка сохранения: ' + err.message, 'error'); }
+}
+
+// ============ AI СКАНЕР ============
+function switchScannerMode(mode, el) {
+  document.querySelectorAll('#scannerScreen .tab').forEach(t => t.classList.remove('active')); el.classList.add('active');
+  document.getElementById('scannerPhotoMode').classList.toggle('hidden', mode === 'text');
+  document.getElementById('scannerTextMode').classList.toggle('hidden', mode === 'photo');
+}
+
+function handleScanFile(event) {
+  const file = event.target.files[0]; if (!file) return;
+  const reader = new FileReader();
+  reader.onload = (e) => {
+    const preview = document.getElementById('scanPreview');
+    preview.src = e.target.result; preview.classList.remove('hidden');
+    recognizeImage(file);
+  };
+  reader.readAsDataURL(file);
+}
+
+async function recognizeImage(fileOrDataUrl) {
+  document.getElementById('scanProgressBlock').classList.remove('hidden');
+  document.getElementById('scanResults').classList.add('hidden');
+  const progressBar = document.getElementById('scanProgressBar');
+  const statusEl = document.getElementById('scanStatus');
+  try {
+    statusEl.textContent = 'Отправка на распознавание...'; progressBar.style.width = '30%';
+    let response;
+    if (fileOrDataUrl instanceof File) {
+      const formData = new FormData(); formData.append('file', fileOrDataUrl);
+      statusEl.textContent = 'Распознавание изображения...'; progressBar.style.width = '60%';
+      response = await apiUpload('/scan/photo', formData);
+    } else if (typeof fileOrDataUrl === 'string' && fileOrDataUrl.startsWith('data:')) {
+      const res = await fetch(fileOrDataUrl); const blob = await res.blob();
+      const formData = new FormData(); formData.append('file', blob, 'image.jpg');
+      statusEl.textContent = 'Распознавание изображения...'; progressBar.style.width = '60%';
+      response = await apiUpload('/scan/photo', formData);
+    }
+    progressBar.style.width = '100%'; statusEl.textContent = 'Готово! Анализируем программу...';
+    setTimeout(() => { scannedProgram = response.exercises || []; renderRecognizedExercises(); document.getElementById('scanProgressBlock').classList.add('hidden'); }, 500);
+  } catch (err) { toast('Ошибка распознавания: ' + err.message, 'error'); document.getElementById('scanProgressBlock').classList.add('hidden'); }
+}
+
+async function parseTextProgram() {
+  const text = document.getElementById('scanTextInput').value;
+  if (!text.trim()) { toast('Введите текст программы', 'error'); return; }
+  document.getElementById('scanProgressBlock').classList.remove('hidden');
+  document.getElementById('scanResults').classList.add('hidden');
+  const progressBar = document.getElementById('scanProgressBar');
+  const statusEl = document.getElementById('scanStatus');
+  try {
+    statusEl.textContent = 'Анализ текста...'; progressBar.style.width = '50%';
+    const formData = new FormData(); formData.append('text', text);
+    const response = await apiUpload('/scan/text', formData);
+    progressBar.style.width = '100%'; statusEl.textContent = 'Готово!';
+    setTimeout(() => { scannedProgram = response.exercises || []; renderRecognizedExercises(); document.getElementById('scanProgressBlock').classList.add('hidden'); }, 500);
+  } catch (err) { toast('Ошибка анализа: ' + err.message, 'error'); document.getElementById('scanProgressBlock').classList.add('hidden'); }
+}
+
+function renderRecognizedExercises() {
+  const container = document.getElementById('recognizedList');
+  if (scannedProgram.length === 0) {
+    container.innerHTML = '<p style="color: var(--warning); font-size: 13px;">⚠️ Не удалось распознать упражнения. Попробуйте другой формат.</p>';
+    document.getElementById('scanResults').classList.remove('hidden'); return;
+  }
+  container.innerHTML = scannedProgram.map((ex, idx) => `
+    <div class="recognized-exercise">
+      <div><div style="font-weight: 600; font-size: 13px;">${ex.name}</div><div style="font-size: 11px; color: var(--text-dim);">${ex.sets}×${ex.reps} @ ${ex.weight || '—'} кг</div></div>
+      <input type="number" value="${ex.weight}" style="width: 70px;" onchange="scannedProgram[${idx}].weight = parseFloat(this.value)">
+      <button class="btn btn-ghost" style="width: auto; padding: 6px 10px;" onclick="scannedProgram.splice(${idx}, 1); renderRecognizedExercises();">×</button>
+    </div>`).join('');
+  document.getElementById('scanResults').classList.remove('hidden');
+  toast(`Распознано ${scannedProgram.length} упражнений`, 'success');
+}
+
+function saveScannedProgram() {
+  if (scannedProgram.length === 0) { toast('Нет упражнений для сохранения', 'error'); return; }
+  toast('Функция сохранения скана в FBB в разработке', 'info');
+}
+
+// ============ РЕКОМЕНДАЦИИ И ОБРАТНАЯ СВЯЗЬ ============
+function renderRecommendations() {
+  document.getElementById('recommendationsContent').innerHTML = `
+    <div class="card"><h2>💡 Общие рекомендации</h2><div style="color: var(--text-dim); font-size: 14px; line-height: 1.7;">
+      <p style="margin-bottom: 10px;"><strong style="color: var(--accent);">🎯 Для роста силовых:</strong> Работайте в диапазоне 80-90% от 1ПМ на 3-5 повторов, 3-5 подходов.</p>
+      <p style="margin-bottom: 10px;"><strong style="color: var(--accent-3);">⏱️ Для WOD:</strong> Используйте интервальный таймер с протоколами Tabata (20/10) или 40/20.</p>
+      <p style="margin-bottom: 10px;"><strong style="color: var(--success);">🏋️ Ваш инвентарь:</strong> Гири 12-32 кг, штанга до 200 кг, гантели 5-27 кг — отлично подходят для FBB.</p>
+      <p><strong style="color: var(--accent-2);">🛌 Восстановление:</strong> Сон 7-9 часов, белок 1.6-2 г/кг веса, отдых 48 часов между тяжелыми тренировками.</p>
+    </div></div>`;
+}
+
+function sendFeedback() {
+  const type = document.getElementById('fbType').value, section = document.getElementById('fbSection').value;
+  const subject = document.getElementById('fbSubject').value, desc = document.getElementById('fbDescription').value;
+  const email = document.getElementById('fbEmail').value;
+  if (!subject || !desc) { toast('Заполните тему и описание', 'error'); return; }
+  const body = `Тип: ${type}\nРаздел: ${section}\n\nОписание:\n${desc}\n\n---\nДата: ${new Date().toLocaleString('ru')}`;
+  window.location.href = `mailto:alexandr.dedurin@mail.ru?subject=${encodeURIComponent('[Кроссфит Дневник] ' + subject)}&body=${encodeURIComponent(body)}`;
+  toast('Открываю почтовый клиент...', 'info');
+}
+
+function clearFeedback() { document.getElementById('fbSubject').value = ''; document.getElementById('fbDescription').value = ''; document.getElementById('fbEmail').value = ''; toast('Форма очищена', 'info'); }
+
+// ============ PWA И АВТОЗАГРУЗКА ============
+window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); deferredPrompt = e; });
+async function installPWA() {
+  if (deferredPrompt) { deferredPrompt.prompt(); const { outcome } = await deferredPrompt.userChoice; if (outcome === 'accepted') toast('Приложение установлено!', 'success'); deferredPrompt = null; document.getElementById('pwaBanner').style.display = 'none'; }
+  else { toast('Используйте меню браузера → "Добавить на главный экран"', 'info'); }
+}
+if (window.matchMedia('(display-mode: standalone)').matches) document.getElementById('pwaBanner').style.display = 'none';
+
+window.addEventListener('load', () => {
+  if (document.getElementById('fbbScreen')) initFBB();
+});
+
+if ('serviceWorker' in navigator) {
+    window.addEventListener('load', () => {
+        navigator.serviceWorker.register('./sw.js')
+            .then(reg => console.log('✅ Service Worker зарегистрирован'))
+            .catch(error => console.log('❌ SW ошибка:', error));
+    });
+}
+    window.addEventListener('online', () => toast('Подключение восстановлено', 'success'));
+    window.addEventListener('offline', () => toast('Офлайн-режим', 'info'));
+// Фикс для мобильных устройств
+document.addEventListener('DOMContentLoaded', function() {
+  // Проверяем, есть ли элементы, перекрывающие форму
+  const authScreen = document.getElementById('authScreen');
+  if (authScreen) {
+    authScreen.style.pointerEvents = 'auto';
+    authScreen.style.zIndex = '1';
+    
+    const inputs = authScreen.querySelectorAll('input, button, select');
+    inputs.forEach(el => {
+      el.style.pointerEvents = 'auto';
+      el.style.zIndex = '100';
+    });
+  }
+});
+</script>
+</body>
+</html>

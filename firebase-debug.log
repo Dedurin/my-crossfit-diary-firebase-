@@ -1,0 +1,75 @@
+[debug] [2026-12-22T12:14:32.358Z] ----------------------------------------------------------------------
+[debug] [2026-12-22T12:14:32.362Z] Command:       C:\Program Files\nodejs\node.exe C:\Users\HP\AppData\Roaming\npm\node_modules\firebase-tools\lib\bin\firebase.js serve --only hosting
+[debug] [2026-12-22T12:14:32.363Z] CLI Version:   16.0.1
+[debug] [2026-12-22T12:14:32.363Z] Platform:      win32
+[debug] [2026-12-22T12:14:32.363Z] Node Version:  v26.5.0
+[debug] [2026-12-22T12:14:32.364Z] Detected Agent: unknown
+[debug] [2026-12-22T12:14:32.364Z] Time:          Tue Dec 22 2026 16:14:32 GMT+0400 (Самарское стандартное время)
+[debug] [2026-12-22T12:14:32.364Z] ----------------------------------------------------------------------
+[debug] 
+[debug] [2026-12-22T12:14:32.401Z] >>> [apiv2][query] GET https://firebase-public.firebaseio.com/cli.json [none]
+[debug] [2026-12-22T12:14:35.492Z] > command requires scopes: ["email","openid","https://www.googleapis.com/auth/cloudplatformprojects.readonly","https://www.googleapis.com/auth/firebase","https://www.googleapis.com/auth/cloud-platform"]
+[debug] [2026-12-22T12:14:35.492Z] > authorizing via signed-in user (gremsinner203@gmail.com)
+[debug] [2026-12-22T12:14:35.493Z] [iam] checking project crossfit-diary-2026-ru for permissions ["firebase.projects.get"]
+[debug] [2026-12-22T12:14:35.495Z] Checked if tokens are valid: true, expires at: 1797942927557
+[debug] [2026-12-22T12:14:35.495Z] Checked if tokens are valid: true, expires at: 1797942927557
+[debug] [2026-12-22T12:14:35.495Z] >>> [apiv2][query] POST https://cloudresourcemanager.googleapis.com/v1/projects/crossfit-diary-2026-ru:testIamPermissions [none]
+[debug] [2026-12-22T12:14:35.496Z] >>> [apiv2][(partial)header] POST https://cloudresourcemanager.googleapis.com/v1/projects/crossfit-diary-2026-ru:testIamPermissions  x-goog-user-project=crossfit-diary-2026-ru
+[debug] [2026-12-22T12:14:35.496Z] >>> [apiv2][body] POST https://cloudresourcemanager.googleapis.com/v1/projects/crossfit-diary-2026-ru:testIamPermissions {"permissions":["firebase.projects.get"]}
+[debug] [2026-12-22T12:14:35.978Z] <<< [apiv2][status] GET https://firebase-public.firebaseio.com/cli.json 200
+[debug] [2026-12-22T12:14:35.979Z] <<< [apiv2][body] GET https://firebase-public.firebaseio.com/cli.json {"cloudBuildErrorAfter":1594252800000,"cloudBuildWarnAfter":1590019200000,"defaultNode10After":1594252800000,"minVersion":"3.0.5","node8DeploysDisabledAfter":1613390400000,"node8RuntimeDisabledAfter":1615809600000,"node8WarnAfter":1600128000000}
+[debug] [2026-12-22T12:14:36.543Z] <<< [apiv2][status] POST https://cloudresourcemanager.googleapis.com/v1/projects/crossfit-diary-2026-ru:testIamPermissions 200
+[debug] [2026-12-22T12:14:36.543Z] <<< [apiv2][body] POST https://cloudresourcemanager.googleapis.com/v1/projects/crossfit-diary-2026-ru:testIamPermissions {"permissions":["firebase.projects.get"]}
+[debug] [2026-12-22T12:14:36.546Z] Checked if tokens are valid: true, expires at: 1797942927557
+[debug] [2026-12-22T12:14:36.547Z] Checked if tokens are valid: true, expires at: 1797942927557
+[debug] [2026-12-22T12:14:36.547Z] >>> [apiv2][query] GET https://cloudresourcemanager.googleapis.com/v1/projects/crossfit-diary-2026-ru [none]
+[debug] [2026-12-22T12:14:36.547Z] >>> [apiv2][(partial)header] GET https://cloudresourcemanager.googleapis.com/v1/projects/crossfit-diary-2026-ru  x-goog-user-project=crossfit-diary-2026-ru
+[debug] [2026-12-22T12:14:36.823Z] <<< [apiv2][status] GET https://cloudresourcemanager.googleapis.com/v1/projects/crossfit-diary-2026-ru 200
+[debug] [2026-12-22T12:14:36.823Z] <<< [apiv2][body] GET https://cloudresourcemanager.googleapis.com/v1/projects/crossfit-diary-2026-ru {"projectNumber":"602349592995","projectId":"crossfit-diary-2026-ru","lifecycleState":"ACTIVE","name":"WiseWOD","labels":{"firebase":"enabled","firebase-core":"disabled"},"createTime":"2026-12-19T11:42:03.571Z"}
+[debug] [2026-12-22T12:14:36.833Z] Checked if tokens are valid: true, expires at: 1797942927557
+[debug] [2026-12-22T12:14:36.834Z] Checked if tokens are valid: true, expires at: 1797942927557
+[debug] [2026-12-22T12:14:36.836Z] >>> [apiv2][query] GET https://firebasehosting.googleapis.com/v1beta1/projects/crossfit-diary-2026-ru/sites 
+[debug] [2026-12-22T12:14:36.836Z] >>> [apiv2][(partial)header] GET https://firebasehosting.googleapis.com/v1beta1/projects/crossfit-diary-2026-ru/sites  x-goog-user-project=crossfit-diary-2026-ru
+[debug] [2026-12-22T12:14:38.690Z] <<< [apiv2][status] GET https://firebasehosting.googleapis.com/v1beta1/projects/crossfit-diary-2026-ru/sites 200
+[debug] [2026-12-22T12:14:38.690Z] <<< [apiv2][body] GET https://firebasehosting.googleapis.com/v1beta1/projects/crossfit-diary-2026-ru/sites {"sites":[{"name":"projects/crossfit-diary-2026-ru/sites/crossfit-diary-2026-ru","defaultUrl":"https://crossfit-diary-2026-ru.web.app","appId":"1:602349592995:web:1656397155dc7ae6e9fa16","type":"DEFAULT_SITE"}]}
+[debug] [2026-12-22T12:14:38.691Z] Checked if tokens are valid: true, expires at: 1797942927557
+[debug] [2026-12-22T12:14:38.691Z] Checked if tokens are valid: true, expires at: 1797942927557
+[debug] [2026-12-22T12:14:38.691Z] >>> [apiv2][query] GET https://firebase.googleapis.com/v1beta1/projects/crossfit-diary-2026-ru/webApps/1:602349592995:web:1656397155dc7ae6e9fa16/config [none]
+[debug] [2026-12-22T12:14:38.691Z] >>> [apiv2][(partial)header] GET https://firebase.googleapis.com/v1beta1/projects/crossfit-diary-2026-ru/webApps/1:602349592995:web:1656397155dc7ae6e9fa16/config  x-goog-user-project=crossfit-diary-2026-ru
+[debug] [2026-12-22T12:14:39.461Z] <<< [apiv2][status] GET https://firebase.googleapis.com/v1beta1/projects/crossfit-diary-2026-ru/webApps/1:602349592995:web:1656397155dc7ae6e9fa16/config 200
+[debug] [2026-12-22T12:14:39.461Z] <<< [apiv2][body] GET https://firebase.googleapis.com/v1beta1/projects/crossfit-diary-2026-ru/webApps/1:602349592995:web:1656397155dc7ae6e9fa16/config {"projectId":"crossfit-diary-2026-ru","appId":"1:602349592995:web:1656397155dc7ae6e9fa16","storageBucket":"crossfit-diary-2026-ru.firebasestorage.app","apiKey":"AIzaSyAQJNsYwziWJ8pa15PaBDvnp0BVyb5PT3w","authDomain":"crossfit-diary-2026-ru.firebaseapp.com","messagingSenderId":"602349592995","projectNumber":"602349592995","version":"2"}
+[debug] [2026-12-22T12:14:39.487Z] Checked if tokens are valid: true, expires at: 1797942927557
+[debug] [2026-12-22T12:14:39.488Z] Checked if tokens are valid: true, expires at: 1797942927557
+[debug] [2026-12-22T12:14:39.489Z] >>> [apiv2][query] GET https://firebase.googleapis.com/v1beta1/projects/crossfit-diary-2026-ru [none]
+[debug] [2026-12-22T12:14:39.489Z] >>> [apiv2][(partial)header] GET https://firebase.googleapis.com/v1beta1/projects/crossfit-diary-2026-ru  x-goog-user-project=crossfit-diary-2026-ru
+[debug] [2026-12-22T12:14:39.941Z] <<< [apiv2][status] GET https://firebase.googleapis.com/v1beta1/projects/crossfit-diary-2026-ru 200
+[debug] [2026-12-22T12:14:39.942Z] <<< [apiv2][body] GET https://firebase.googleapis.com/v1beta1/projects/crossfit-diary-2026-ru {"projectId":"crossfit-diary-2026-ru","projectNumber":"602349592995","displayName":"WiseWOD","name":"projects/crossfit-diary-2026-ru","resources":{"hostingSite":"crossfit-diary-2026-ru"},"state":"ACTIVE","etag":"1_c421c1f4-8715-4d46-8205-2497d3251706"}
+[info] i  hosting[crossfit-diary-2026-ru]: Serving hosting files from: public {"metadata":{"emulator":{"name":"hosting"},"message":"Serving hosting files from: \u001b[1mpublic\u001b[22m"}}
+[info] +  hosting[crossfit-diary-2026-ru]: Local server: http://localhost:5000 {"metadata":{"emulator":{"name":"hosting"},"message":"Local server: \u001b[4m\u001b[1mhttp://localhost:5000\u001b[22m\u001b[24m"}}
+[debug] [2026-12-22T12:17:42.622Z] ----------------------------------------------------------------------
+[debug] [2026-12-22T12:17:42.626Z] Command:       C:\Program Files\nodejs\node.exe C:\Users\HP\AppData\Roaming\npm\node_modules\firebase-tools\lib\bin\firebase.js deploy --only hosting --force
+[debug] [2026-12-22T12:17:42.627Z] CLI Version:   16.0.1
+[debug] [2026-12-22T12:17:42.628Z] Platform:      win32
+[debug] [2026-12-22T12:17:42.628Z] Node Version:  v26.5.0
+[debug] [2026-12-22T12:17:42.629Z] Detected Agent: unknown
+[debug] [2026-12-22T12:17:42.629Z] Time:          Tue Dec 22 2026 16:17:42 GMT+0400 (Самарское стандартное время)
+[debug] [2026-12-22T12:17:42.630Z] ----------------------------------------------------------------------
+[debug] 
+[debug] [2026-12-22T12:17:47.614Z] > command requires scopes: ["email","openid","https://www.googleapis.com/auth/cloudplatformprojects.readonly","https://www.googleapis.com/auth/firebase","https://www.googleapis.com/auth/cloud-platform"]
+[debug] [2026-12-22T12:17:47.615Z] > authorizing via signed-in user (gremsinner203@gmail.com)
+[debug] [2026-12-22T12:17:47.615Z] [iam] checking project crossfit-diary-2026-ru for permissions ["firebase.projects.get","firebasehosting.sites.update"]
+[debug] [2026-12-22T12:17:47.645Z] Checked if tokens are valid: true, expires at: 1797942927557
+[debug] [2026-12-22T12:17:47.646Z] Checked if tokens are valid: true, expires at: 1797942927557
+[debug] [2026-12-22T12:17:47.648Z] >>> [apiv2][query] POST https://cloudresourcemanager.googleapis.com/v1/projects/crossfit-diary-2026-ru:testIamPermissions [none]
+[debug] [2026-12-22T12:17:47.648Z] >>> [apiv2][(partial)header] POST https://cloudresourcemanager.googleapis.com/v1/projects/crossfit-diary-2026-ru:testIamPermissions  x-goog-user-project=crossfit-diary-2026-ru
+[debug] [2026-12-22T12:17:47.648Z] >>> [apiv2][body] POST https://cloudresourcemanager.googleapis.com/v1/projects/crossfit-diary-2026-ru:testIamPermissions {"permissions":["firebase.projects.get","firebasehosting.sites.update"]}
+[debug] [2026-12-22T12:17:48.745Z] <<< [apiv2][status] POST https://cloudresourcemanager.googleapis.com/v1/projects/crossfit-diary-2026-ru:testIamPermissions 200
+[debug] [2026-12-22T12:17:48.745Z] <<< [apiv2][body] POST https://cloudresourcemanager.googleapis.com/v1/projects/crossfit-diary-2026-ru:testIamPermissions {"permissions":["firebase.projects.get","firebasehosting.sites.update"]}
+[debug] [2026-12-22T12:17:48.748Z] Checked if tokens are valid: true, expires at: 1797942927557
+[debug] [2026-12-22T12:17:48.748Z] Checked if tokens are valid: true, expires at: 1797942927557
+[debug] [2026-12-22T12:17:48.749Z] >>> [apiv2][query] GET https://firebase.googleapis.com/v1beta1/projects/crossfit-diary-2026-ru [none]
+[debug] [2026-12-22T12:17:48.749Z] >>> [apiv2][(partial)header] GET https://firebase.googleapis.com/v1beta1/projects/crossfit-diary-2026-ru  x-goog-user-project=crossfit-diary-2026-ru
+[debug] [2026-12-22T12:17:59.389Z] *** [apiv2] error from fetch(https://firebase.googleapis.com/v1beta1/projects/crossfit-diary-2026-ru, {"headers":{},"method":"GET","signal":{}}): ConnectTimeoutError: Connect Timeout Error (attempted addresses: 172.217.119.4:443, timeout: 10000ms)
+[debug] [2026-12-22T12:17:59.389Z] Failed to make request to https://firebase.googleapis.com/v1beta1/projects/crossfit-diary-2026-ru (original: Connect Timeout Error (attempted addresses: 172.217.119.4:443, timeout: 10000ms))
+[error] 
+[error] Error: Assertion failed: resolving hosting target of a site with no site name or target name. This should have caused an error earlier

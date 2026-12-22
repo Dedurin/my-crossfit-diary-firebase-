@@ -6,6 +6,7 @@
 // Ждём, пока Firebase SDK загрузится из HTML
 document.addEventListener('DOMContentLoaded', () => {
   initApp();
+  
 });
 
 function initApp() {
@@ -709,4 +710,55 @@ function initApp() {
   loadProfile();
   updateCalc();
   renderProgress();
+  // Предупреждение о неподдерживаемом браузере
+(function() {
+  const ua = navigator.userAgent;
+  const isChrome = /Chrome/.test(ua) && !/Edg|OPR|YaBrowser|SamsungBrowser/.test(ua);
+  const isSafari = /Safari/.test(ua) && !/Chrome/.test(ua);
+  
+  if (!isChrome && !isSafari && !window.matchMedia('(display-mode: standalone)').matches) {
+    setTimeout(() => {
+      const warn = document.createElement('div');
+      warn.innerHTML = '⚠️ Для установки приложения используйте <b>Google Chrome</b>';
+      warn.style.cssText = 'position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:#ff6b35;color:#fff;padding:12px 20px;border-radius:12px;z-index:9999;box-shadow:0 4px 12px rgba(0,0,0,.3);font-size:14px;max-width:90%;text-align:center';
+      document.body.appendChild(warn);
+      setTimeout(() => warn.remove(), 8000);
+    }, 2000);
+  }
+})();
 }
+  /* =========================================================
+     PWA УСТАНОВКА (НОВАЯ КНОПКА В ШАПКЕ)
+     ========================================================= */
+  const installBtn = document.getElementById('installBtn');
+  
+  // Ловим событие установки от браузера
+  window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    window.deferredPrompt = e;
+    if (installBtn) installBtn.classList.remove('hidden');
+  });
+
+  // Клик по ярлыку "Установить"
+  if (installBtn) {
+    installBtn.addEventListener('click', async (e) => {
+      e.preventDefault();
+      
+      if (window.deferredPrompt) {
+        window.deferredPrompt.prompt();
+        const { outcome } = await window.deferredPrompt.userChoice;
+        
+        if (outcome === 'accepted') {
+          installBtn.classList.add('hidden');
+        }
+        window.deferredPrompt = null;
+      } else {
+        alert('⚠️ Для установки нажмите в меню браузера:\n\n📱 Android Chrome: Меню (⋮) → "Установить приложение"\n🍎 iPhone Safari: Поделиться → "На экран Домой"');
+      }
+    });
+  }
+
+  // Скрыть кнопку, если приложение уже установлено как PWA
+  if (window.matchMedia('(display-mode: standalone)').matches) {
+    if (installBtn) installBtn.classList.add('hidden');
+  }
